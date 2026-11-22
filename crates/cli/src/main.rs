@@ -977,7 +977,7 @@ fn status(args: &Arguments) -> Result<(), String> {
                 .iter()
                 .map(|store| status_fields(store, &home))
                 .collect::<Result<Vec<_>, _>>()?;
-            println!("{}", swift_json(&rows));
+            println!("{}", json_text(args, &serde_json::Value::Array(rows)));
             return Ok(());
         }
         for (idx, store) in stores.iter().enumerate() {
@@ -994,7 +994,7 @@ fn status(args: &Arguments) -> Result<(), String> {
     if args.flag("--json") {
         // Swift prints the dict itself here (JSONSerialization on a single dict),
         // not a one-row array.
-        println!("{}", swift_json_value(&status_fields(&store, &home)?));
+        println!("{}", json_text(args, &status_fields(&store, &home)?));
         return Ok(());
     }
     print_store_status(&store, &home).map_err(|e| e.to_string())?;
@@ -1698,19 +1698,71 @@ fn swift_number(value: &serde_json::Number) -> String {
 /// separators, `/` escaped as `\/`, controls as the short escapes with uppercase
 /// `\uXXXX` for the rest, empty containers printed as `[`, a blank line, the
 /// closing indent — serde's Map is a BTreeMap, so `hit_fields` rows arrive sorted.
+#[cfg(test)]
 fn swift_json(rows: &[serde_json::Value]) -> String {
     swift_json_value(&serde_json::Value::Array(rows.to_vec()))
 }
 
 /// `JSONSerialization.data(withJSONObject:, [.prettyPrinted, .sortedKeys])` for any
 /// value — `status --json` without `--all` prints the dict itself (main.swift #178).
+#[cfg(test)]
 fn swift_json_value(value: &serde_json::Value) -> String {
-    fn esc(s: &str) -> String {
+    swift_json_value_as(value, false)
+}
+
+/// Whether `--json` prints the ASCII form (`swift_json_value_as(_, true)`). No Swift
+/// counterpart: DigUp-RS extension for goal 2. A Windows pipe is decoded by the reader in
+/// the console code page (PowerShell's `ConvertFrom-Json`, Python `text=True`: CP874 on a
+/// Thai machine), so raw UTF-8 names arrive garbled; a console needs nothing, since std
+/// writes it as UTF-16. Unix default bytes stay Swift's (byte parity).
+fn json_ascii(args: &Arguments) -> bool {
+    use std::io::IsTerminal;
+    json_ascii_decision(
+        args.flag("--ascii"),
+        std::env::var(JSON_ASCII_ENV).ok().as_deref(),
+        cfg!(windows),
+        std::io::stdout().is_terminal(),
+    )
+}
+
+/// The environment switch beside `--ascii`: `1` turns the ASCII form on on any OS, `0` (or
+/// empty) keeps raw UTF-8 even on a Windows pipe.
+const JSON_ASCII_ENV: &str = "DIGUP_JSON_ASCII";
+
+/// `json_ascii`'s rule, its inputs passed in: `--ascii` wins, then `DIGUP_JSON_ASCII`, then
+/// the default — ASCII only on Windows with stdout not a console.
+fn json_ascii_decision(
+    flag: bool,
+    env: Option<&str>,
+    windows: bool,
+    stdout_is_console: bool,
+) -> bool {
+    if flag {
+        return true;
+    }
+    match env {
+        Some(value) => !matches!(value.trim(), "" | "0"),
+        None => windows && !stdout_is_console,
+    }
+}
+
+/// The `--json` answer for these `args`: Swift's bytes, or the ASCII form (`json_ascii`).
+fn json_text(args: &Arguments, value: &serde_json::Value) -> String {
+    swift_json_value_as(value, json_ascii(args))
+}
+
+/// `swift_json_value`, with `ascii` the DigUp-RS ASCII form: the same layout and short
+/// escapes, every non-ASCII char as uppercase `\uXXXX` (UTF-16, so a surrogate pair past
+/// the BMP) and `/` left as is, so any JSON parser gives the same strings back whatever
+/// code page the reader decodes the bytes in.
+fn swift_json_value_as(value: &serde_json::Value, ascii: bool) -> String {
+    let esc = |s: &str| -> String {
         let mut out = String::with_capacity(s.len() + 2);
         for c in s.chars() {
             match c {
                 '"' => out.push_str("\\\""),
                 '\\' => out.push_str("\\\\"),
+                '/' if ascii => out.push('/'),
                 '/' => out.push_str("\\/"),
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
@@ -1718,12 +1770,23 @@ fn swift_json_value(value: &serde_json::Value) -> String {
                 '\u{8}' => out.push_str("\\b"),
                 '\u{c}' => out.push_str("\\f"),
                 c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+                c if ascii && !c.is_ascii() => {
+                    let mut units = [0u16; 2];
+                    for unit in c.encode_utf16(&mut units) {
+                        out.push_str(&format!("\\u{:04X}", unit));
+                    }
+                }
                 c => out.push(c),
             }
         }
         out
-    }
-    fn write(value: &serde_json::Value, indent: usize, out: &mut String) {
+    };
+    fn write(
+        value: &serde_json::Value,
+        indent: usize,
+        esc: &dyn Fn(&str) -> String,
+        out: &mut String,
+    ) {
         use serde_json::Value;
         match value {
             Value::Object(map) => {
@@ -1748,7 +1811,7 @@ fn swift_json_value(value: &serde_json::Value) -> String {
                     out.push('"');
                     out.push_str(&esc(key));
                     out.push_str("\" : ");
-                    write(item, indent + 2, out);
+                    write(item, indent + 2, esc, out);
                 }
                 out.push('\n');
                 out.push_str(&open);
@@ -1769,7 +1832,7 @@ fn swift_json_value(value: &serde_json::Value) -> String {
                         out.push_str(",\n");
                     }
                     out.push_str(&inner);
-                    write(item, indent + 2, out);
+                    write(item, indent + 2, esc, out);
                 }
                 out.push('\n');
                 out.push_str(&open);
@@ -1786,7 +1849,7 @@ fn swift_json_value(value: &serde_json::Value) -> String {
         }
     }
     let mut out = String::new();
-    write(value, 0, &mut out);
+    write(value, 0, &esc, &mut out);
     out
 }
 
@@ -2087,7 +2150,7 @@ fn search(args: &Arguments) -> Result<(), String> {
                 )
             })
             .collect();
-        println!("{}", swift_json(&rows));
+        println!("{}", json_text(args, &serde_json::Value::Array(rows)));
         return Ok(());
     }
     if paired.is_empty() {
@@ -2286,7 +2349,7 @@ fn show(args: &Arguments) -> Result<(), String> {
             .iter()
             .map(digup_services::search_service::segment_fields)
             .collect();
-        println!("{}", swift_json(&rows));
+        println!("{}", json_text(args, &serde_json::Value::Array(rows)));
         return Ok(());
     }
     for (idx, detail) in results.iter().enumerate() {
@@ -3168,6 +3231,77 @@ mod tests {
         assert_eq!(
             err,
             "unknown kind spreadsheet; use screenshot, image, pdf, doc, audio, video, code"
+        );
+    }
+
+    /// Goal 2: the `--json` ASCII mode. PowerShell (`| ConvertFrom-Json`, `$r = digup …`) and
+    /// Python `text=True` decode a Windows pipe in the console code page (CP874 on a Thai
+    /// machine), so raw UTF-8 names arrive as `เธ…`. Every non-ASCII char as `\uXXXX`
+    /// (surrogate pairs past the BMP) survives any decoding, and any JSON parser gives the
+    /// same strings back.
+    #[test]
+    fn ascii_json_escapes_thai_and_round_trips() {
+        let row = serde_json::json!({
+            "path": "C:/Users/สมชาย/รูป/แมว.jpg",
+            "excerpt": "…«แมว»… 😀 \"q\" \\ \n\u{01}\u{7f}",
+        });
+        let out = super::swift_json_value_as(&row, true);
+        assert!(out.is_ascii(), "non-ASCII byte in: {out}");
+        assert!(
+            !out.contains("\\/"),
+            "`/` stays unescaped in ASCII mode: {out}"
+        );
+        assert!(out.contains("\\u0E41"), "Thai as uppercase \\uXXXX: {out}");
+        assert!(
+            out.contains("\\uD83D\\uDE00"),
+            "a surrogate pair past the BMP: {out}"
+        );
+        let back: serde_json::Value = serde_json::from_str(&out).expect("ASCII mode parses");
+        assert_eq!(back, row);
+        // The Swift layout is kept: same indents and separators, only the escapes differ.
+        assert_eq!(
+            super::swift_json_value_as(&serde_json::json!([]), true),
+            "[\n\n]"
+        );
+    }
+
+    /// The default writer is untouched by the ASCII mode: Swift's bytes (`\/`, raw UTF-8).
+    #[test]
+    fn default_json_is_still_swift_bytes() {
+        let row = serde_json::json!({"path": "C:/Users/สมชาย/แมว.jpg", "e": "😀\u{1}"});
+        let want = "{\n  \"e\" : \"😀\\u0001\",\n  \"path\" : \"C:\\/Users\\/สมชาย\\/แมว.jpg\"\n}";
+        assert_eq!(super::swift_json_value(&row), want);
+        assert_eq!(super::swift_json_value_as(&row, false), want);
+    }
+
+    /// When `--json` goes ASCII: `--ascii` anywhere; `DIGUP_JSON_ASCII=1` anywhere
+    /// (`=0` keeps raw UTF-8 even on a Windows pipe); otherwise only on Windows with stdout
+    /// not a console (a console gets UTF-16 from std, so it reads Thai as is). Unix default
+    /// bytes stay Swift's.
+    #[test]
+    fn json_ascii_decision() {
+        use super::json_ascii_decision as d;
+        // (flag, env, windows, stdout is a console)
+        assert!(!d(false, None, false, false), "unix pipe: Swift bytes");
+        assert!(!d(false, None, false, true), "unix console: Swift bytes");
+        assert!(d(false, None, true, false), "Windows pipe: ASCII");
+        assert!(
+            !d(false, None, true, true),
+            "Windows console: UTF-16 via std"
+        );
+        assert!(d(true, None, false, true), "--ascii anywhere");
+        assert!(
+            d(false, Some("1"), false, false),
+            "DIGUP_JSON_ASCII=1 anywhere"
+        );
+        assert!(
+            !d(false, Some("0"), true, false),
+            "DIGUP_JSON_ASCII=0 opts out"
+        );
+        assert!(!d(false, Some(""), true, true));
+        assert!(
+            d(true, Some("0"), false, false),
+            "the flag wins over the env"
         );
     }
 }

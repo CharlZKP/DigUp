@@ -40,6 +40,10 @@ Options:
   --text               include the full matched segment text (page, passage, OCR or code lines) in search output
   --keyword            keyword-only search (FTS5 + symbol definition lookup, skips loading the embedding model)
   --strong             omit weaker tail matches (below 0.5× the top hit's score)
+  --ascii              search, show and status --json as pure ASCII: non-ASCII as \uXXXX, `/` unescaped
+                       (any JSON parser reads it back unchanged); the default on Windows when stdout is
+                       not a console (a pipe PowerShell or Python would decode in the code page);
+                       DIGUP_JSON_ASCII=1 turns it on anywhere, DIGUP_JSON_ASCII=0 keeps raw UTF-8
   --kind K,K           screenshot, image, pdf, doc, audio, video, code
   --include-code       also index loose source code and data files as documents (outside code projects)
   --include-datasets   don't skip folders that look like datasets

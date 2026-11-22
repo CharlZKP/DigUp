@@ -82,3 +82,53 @@ fn keyword_search_omits_a_deleted_file() {
     let rows: serde_json::Value = serde_json::from_slice(&stdout).expect("--json parses");
     assert_eq!(rows, serde_json::json!([]), "rows: {rows}");
 }
+
+/// Goal 2: `--ascii` (or `DIGUP_JSON_ASCII=1`) prints pure-ASCII JSON — non-ASCII as `\uXXXX`
+/// — that parses back to the same Thai path. The default on unix stays Swift's bytes (raw
+/// UTF-8, `/` as `\/`); on Windows a piped stdout gets the ASCII form by default.
+#[test]
+fn ascii_json_is_pure_ascii_and_round_trips() {
+    let work = tempfile::tempdir().expect("a work folder");
+    let store = work.path().join("index");
+    std::fs::create_dir_all(&store).expect("the store folder");
+    let folder = work.path().join("รูป");
+    std::fs::create_dir_all(&folder).expect("a Thai folder");
+    let file = folder.join("zebrafinch-แมว.txt");
+    std::fs::write(&file, "meow\n").expect("a Thai-named file");
+    index_file(&store, &file);
+    let want = index_path(&file);
+
+    type Asked<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+    let asked: [Asked; 2] = [
+        (&["zebrafinch", "--keyword", "--json", "--ascii"], &[]),
+        (
+            &["zebrafinch", "--keyword", "--json"],
+            &[("DIGUP_JSON_ASCII", "1")],
+        ),
+    ];
+    for (args, env) in asked {
+        let (exit, stdout, stderr) = search(&store, args, env);
+        assert_eq!(exit, 0, "search failed: {stderr}");
+        assert!(
+            stdout.is_ascii(),
+            "{args:?} {env:?}: non-ASCII bytes in {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let rows: serde_json::Value = serde_json::from_slice(&stdout).expect("--json parses");
+        assert_eq!(
+            rows[0]["path"].as_str(),
+            Some(want.as_str()),
+            "rows: {rows}"
+        );
+    }
+
+    if cfg!(not(windows)) {
+        let (exit, stdout, stderr) = search(&store, &["zebrafinch", "--keyword", "--json"], &[]);
+        assert_eq!(exit, 0, "search failed: {stderr}");
+        let text = String::from_utf8(stdout).expect("UTF-8");
+        assert!(
+            text.contains(&want.replace('/', "\\/")),
+            "the unix default is Swift's bytes: {text}"
+        );
+    }
+}
