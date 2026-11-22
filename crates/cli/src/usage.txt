@@ -61,6 +61,9 @@ Options:
   --include-datasets   don't skip folders that look like datasets
   --exclude DIR        don't index this folder (repeatable)
   --exclude-ext EXT    don't index files with this extension (repeatable, or comma-separated: "heic,txt")
+  --use-cli-defaults   index/recheck: walk with this command line's options even though the index
+                       records none (by default they walk with the options the app's indexer
+                       recorded, explicit --include-*/--exclude* flags on top)
   --reindex            drop vectors and embed everything again (after changing settings or model)
   --zgate Z            how far a meaning match must stand out (default 2.0)
   --word-weight W      bonus for containing all of the query's words (default 2.0, and for code see Searcher)

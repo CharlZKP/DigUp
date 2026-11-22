@@ -850,8 +850,9 @@ fn index(args: &Arguments) -> Result<(), String> {
         let embedder = LlamaEmbedder::new(&models, false, None, Some(&log))?;
         Ok(Box::new(embedder) as Box<dyn Embedder>)
     });
-    let mut indexer =
-        Indexer::new(store, args.options(), make_embedder).map_err(|e| e.to_string())?;
+    // The walk options the index's own indexer stored (review H2), not the CLI's defaults.
+    let options = recheck::walk_options(args, &store, args.flag("--code"))?;
+    let mut indexer = Indexer::new(store, options, make_embedder).map_err(|e| e.to_string())?;
     indexer.costs_folder = Some(index_folder.clone());
     indexer.embedder_source = Some(digup_runtime::model_info().vector_source());
     indexer.store.read_again_once().map_err(|e| e.to_string())?;
@@ -866,6 +867,7 @@ fn index(args: &Arguments) -> Result<(), String> {
         &sync.report.to_json(),
     )
     .map_err(|e| e.to_string())?;
+    recheck::adopt_walk_options(&indexer.store, &indexer.options)?;
     let home = std::env::var("HOME").unwrap_or_default();
     println!(
         "index: {}",

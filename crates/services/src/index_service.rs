@@ -289,6 +289,12 @@ fn run(config: IndexServiceConfig) -> Result<i32, String> {
             .set_roots(&path_texts(&config.code_roots), true)
             .map_err(|e| e.to_string())?;
     }
+    // …and how it walks them: `digup recheck`/`digup index` walk with these, never the CLI's
+    // defaults (a walk with other options removes or queues files the app's walk wouldn't).
+    store_walk_options(&main.indexer.store, &config.options).map_err(|e| e.to_string())?;
+    if let Some(code) = &code {
+        store_walk_options(&code.indexer.store, &config.code_options).map_err(|e| e.to_string())?;
+    }
     let controls = Rc::new(Controls::open(&config.index, code.is_some())?);
     controls.take_back_orphans();
     let beat = Arc::new(Mutex::new(Beat::new("starting")));
@@ -321,6 +327,93 @@ fn path_texts(paths: &[PathBuf]) -> Vec<String> {
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect()
+}
+
+/// The `meta` key holding the walk options of the indexer that owns the index ([`WalkOptions`]).
+pub const WALK_OPTIONS_KEY: &str = "walk_options";
+
+/// The fields of `IndexOptions` that decide which files a walk finds (the crawl's filters), as
+/// the index's owner walked with them. Stored in `meta.walk_options` as JSON by the helper at
+/// start (beside its roots), read back by `digup recheck` and `digup index`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkOptions {
+    pub include_code: bool,
+    pub include_datasets: bool,
+    pub max_code_bytes: i64,
+    pub max_notebook_bytes: i64,
+    pub excluded_folders: Vec<String>,
+    pub excluded_extensions: Vec<String>,
+}
+
+impl WalkOptions {
+    pub fn of(options: &IndexOptions) -> Self {
+        let mut extensions: Vec<String> = options.excluded_extensions.iter().cloned().collect();
+        extensions.sort();
+        WalkOptions {
+            include_code: options.include_code,
+            include_datasets: options.include_datasets,
+            max_code_bytes: options.max_code_bytes,
+            max_notebook_bytes: options.max_notebook_bytes,
+            excluded_folders: options.excluded_folders.clone(),
+            excluded_extensions: extensions,
+        }
+    }
+
+    /// `options` with these walk fields (the rest — `code`, the media budgets — kept).
+    pub fn apply(&self, options: &mut IndexOptions) {
+        options.include_code = self.include_code;
+        options.include_datasets = self.include_datasets;
+        options.max_code_bytes = self.max_code_bytes;
+        options.max_notebook_bytes = self.max_notebook_bytes;
+        options.excluded_folders = self.excluded_folders.clone();
+        options.excluded_extensions = self.excluded_extensions.iter().cloned().collect();
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "include_code": self.include_code,
+            "include_datasets": self.include_datasets,
+            "max_code_bytes": self.max_code_bytes,
+            "max_notebook_bytes": self.max_notebook_bytes,
+            "excluded_folders": self.excluded_folders,
+            "excluded_extensions": self.excluded_extensions,
+        })
+        .to_string()
+    }
+
+    /// None when `text` isn't this shape (every field is required: a partial row is not trusted).
+    pub fn from_json(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let strings = |key: &str| -> Option<Vec<String>> {
+            value
+                .get(key)?
+                .as_array()?
+                .iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect()
+        };
+        Some(WalkOptions {
+            include_code: value.get("include_code")?.as_bool()?,
+            include_datasets: value.get("include_datasets")?.as_bool()?,
+            max_code_bytes: value.get("max_code_bytes")?.as_i64()?,
+            max_notebook_bytes: value.get("max_notebook_bytes")?.as_i64()?,
+            excluded_folders: strings("excluded_folders")?,
+            excluded_extensions: strings("excluded_extensions")?,
+        })
+    }
+}
+
+/// Stores `options`' walk fields as this index's (`meta.walk_options`).
+pub fn store_walk_options(store: &IndexStore, options: &IndexOptions) -> digup_core::Result<()> {
+    store.set_meta(WALK_OPTIONS_KEY, Some(&WalkOptions::of(options).to_json()))
+}
+
+/// The walk options stored in this index, if any (and readable).
+pub fn stored_walk_options(store: &IndexStore) -> digup_core::Result<Option<WalkOptions>> {
+    Ok(store
+        .meta(WALK_OPTIONS_KEY)?
+        .as_deref()
+        .and_then(WalkOptions::from_json))
 }
 
 /// `IndexService.Part` + `indexService`'s `part(_:)`: the store, its indexer

@@ -88,8 +88,7 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
             "recheck never starts the model",
         ))
     });
-    let mut options = args.options();
-    options.code = code;
+    let options = walk_options(args, &store, code)?;
     let mut indexer = Indexer::new(store, options, make_embedder).map_err(|e| e.to_string())?;
     let summary = if dry_run {
         // The whole sync inside a transaction that is rolled back: the report, nothing written.
@@ -112,6 +111,7 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         adopt_roots(&indexer.store, &folders, code, &summary.report.to_json())
             .map_err(|e| e.to_string())?;
+        adopt_walk_options(&indexer.store, &indexer.options)?;
         summary
     };
     let queued_paths =
@@ -300,6 +300,82 @@ pub(crate) fn adopt_roots(
         }
     }
     Ok(())
+}
+
+/// Says why a walk with this command line's options is refused (review H2).
+const NO_STORED_OPTIONS: &str = "this index holds files but no record of the options its indexer walks with (an older build made it); a walk with other options would remove or queue files the app's wouldn't. Run the app (or its helper) once so it records them, or pass --use-cli-defaults to walk with this command line's options";
+
+/// The options a walk run here (`recheck`, `digup index`) uses: the ones the index's own indexer
+/// stored (`index_service::WalkOptions`), never the CLI's defaults — with this command line's
+/// explicit walk flags over them (`--include-code`, `--include-datasets`, `--exclude`
+/// (`--code-exclude` too with `--code`), `--exclude-ext`). An index with nothing stored is walked
+/// with the command line's options only when it holds no files yet or `--use-cli-defaults` says
+/// so; otherwise refused.
+pub(crate) fn walk_options(
+    args: &Arguments,
+    store: &IndexStore,
+    code: bool,
+) -> Result<digup_core::options::IndexOptions, String> {
+    use digup_services::index_service::stored_walk_options;
+    let mut options = args.options();
+    options.code = code;
+    if args.flag("--use-cli-defaults") {
+        return Ok(options);
+    }
+    let Some(stored) = stored_walk_options(store).map_err(|e| e.to_string())? else {
+        if has_files(store).map_err(|e| e.to_string())? {
+            return Err(NO_STORED_OPTIONS.to_string());
+        }
+        return Ok(options);
+    };
+    let explicit = options.clone();
+    stored.apply(&mut options);
+    if args.flag("--include-code") {
+        options.include_code = true;
+    }
+    if args.flag("--include-datasets") {
+        options.include_datasets = true;
+    }
+    let mut folders = explicit.excluded_folders;
+    if code {
+        folders.extend(
+            args.list("--code-exclude")
+                .iter()
+                .map(|folder| folder_url(folder).to_string_lossy().into_owned()),
+        );
+    }
+    if !folders.is_empty() {
+        options.excluded_folders = folders;
+    }
+    if !explicit.excluded_extensions.is_empty() {
+        options.excluded_extensions = explicit.excluded_extensions;
+    }
+    Ok(options)
+}
+
+/// After a walk run here: an index with no walk options stored takes this walk's, so the next
+/// recheck walks the same way (the app's helper overwrites them with its own when it starts).
+pub(crate) fn adopt_walk_options(
+    store: &IndexStore,
+    options: &digup_core::options::IndexOptions,
+) -> Result<(), String> {
+    use digup_services::index_service::{store_walk_options, stored_walk_options};
+    if stored_walk_options(store)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        store_walk_options(store, options).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn has_files(store: &IndexStore) -> digup_core::db::Result<bool> {
+    let mut any = false;
+    store.db.query("SELECT 1 FROM files LIMIT 1", [], |_| {
+        any = true;
+        Ok(())
+    })?;
+    Ok(any)
 }
 
 /// The paths of up to `limit` of `ids`, in `ids`' order.

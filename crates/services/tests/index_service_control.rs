@@ -235,3 +235,27 @@ fn requests_from_another_connection_are_answered() {
         "the root keeps its last report: {kept}"
     );
 }
+
+#[test]
+fn the_walk_options_are_stored_beside_the_roots() {
+    use digup_services::index_service::stored_walk_options;
+    let fx = Fixture::new("walk-options");
+    let mut config = fx.config();
+    config.options.include_datasets = true;
+    config.options.excluded_folders = vec![fx.root.join("sub").to_string_lossy().into_owned()];
+    config.options.excluded_extensions = IndexOptions::extensions("heic, txt");
+    assert_eq!(index_service(config), 0);
+    let stored = stored_walk_options(&fx.store())
+        .unwrap()
+        .expect("the helper stored how it walks");
+    assert!(stored.include_datasets);
+    assert!(!stored.include_code);
+    assert_eq!(
+        stored.excluded_folders,
+        vec![fx.root.join("sub").to_string_lossy().into_owned()]
+    );
+    assert_eq!(stored.excluded_extensions, vec!["heic", "txt"]);
+    let mut back = IndexOptions::default();
+    stored.apply(&mut back);
+    assert!(back.include_datasets && back.excluded_extensions.contains("txt"));
+}
