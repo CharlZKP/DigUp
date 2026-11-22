@@ -97,6 +97,9 @@ pub struct Event {
     pub state: String,
     pub seconds: f64,
     pub note: Option<String>,
+    /// The file the run takes after this one (its order: batches, held and stopped runs
+    /// aside), `None` after the last: what a heartbeat names as being read.
+    pub next: Option<String>,
 }
 
 /// `Indexer.Step`: one step of the later pass.
@@ -705,10 +708,15 @@ impl Indexer {
         self.process(
             &jobs,
             should_stop,
-            &mut |_index, job, results, seconds| {
+            &mut |index, job, results, seconds| {
                 for (offset, file) in job.files.iter().enumerate() {
                     let (state, note) = &results[offset];
                     *states.entry(state.clone()).or_insert(0) += 1;
+                    let next = job
+                        .files
+                        .get(offset + 1)
+                        .or_else(|| jobs.get(index + 1).map(|job| &job.files[0]))
+                        .map(|file| file.path.clone());
                     on_event(&Event {
                         done: done + offset + 1,
                         total,
@@ -717,6 +725,7 @@ impl Indexer {
                         state: state.clone(),
                         seconds,
                         note: note.clone(),
+                        next,
                     });
                 }
                 done += job.files.len();

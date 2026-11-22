@@ -578,3 +578,29 @@ fn an_unchanged_row_gains_its_identity_and_a_later_move_reads_nothing() {
     assert_tree_moved(&fx, &before, &s);
     assert_eq!(s.report.hashed, 0, "identity decides: nothing read");
 }
+
+/// L7 (the engine half): each file's event names the file the run reads next, in the run's own
+/// order (batches included), so a heartbeat needn't load the whole queue to guess it.
+#[test]
+fn each_event_names_the_file_read_next() {
+    let fx = Fixture::new();
+    for i in 0..4 {
+        fx.write(&format!("d{i}.txt"), &body(i));
+    }
+    let mut indexer = fx.indexer();
+    indexer
+        .sync(std::slice::from_ref(&fx.root), &mut |_| {})
+        .expect("sync");
+    let mut seen: Vec<(String, Option<String>)> = Vec::new();
+    indexer
+        .run(None, None, &|| false, &mut |event| {
+            seen.push((event.path.clone(), event.next.clone()))
+        })
+        .expect("run");
+    indexer.finish();
+    assert_eq!(seen.len(), 4);
+    for pair in seen.windows(2) {
+        assert_eq!(pair[0].1.as_ref(), Some(&pair[1].0));
+    }
+    assert_eq!(seen[3].1, None, "nothing after the last");
+}
