@@ -20,6 +20,11 @@ pub const SCHEMA_VERSION: i64 = 6;
 const MAX_PAGES: i64 = 5_000; // IndexOptions.maxPages
 const MAX_CHUNKS: i64 = 5_000; // IndexOptions.maxChunks
 
+/// Not cancelled: a `queue_holds` row (`ext.rs`; `queue::cancel_*`) keeps a queued file out of
+/// `pending`/`unfinished` and their counts until `queue::retry` lifts it. With no holds this
+/// filters nothing, so the queue and its order read exactly as the engine's.
+const NOT_HELD: &str = " AND NOT EXISTS (SELECT 1 FROM queue_holds h WHERE h.file = files.id)";
+
 /// The main index's file in the index folder (IndexStore.swift:178).
 pub const MAIN_FILE: &str = "index.sqlite";
 /// The code index, a file of its own beside it (IndexStore.swift:181).
@@ -507,7 +512,8 @@ PRAGMA user_version = 5;"
     }
 
     /// Files waiting to be embedded, in indexing order; `only` narrows it to some files
-    /// (`pending`, IndexStore.swift:699). An empty `only` answers empty, as Swift does.
+    /// (`pending`, IndexStore.swift:699). An empty `only` answers empty, as Swift does. A
+    /// cancelled file (`NOT_HELD`) waits out of the queue, in its place, until it's retried.
     pub fn pending(
         &self,
         limit: Option<i64>,
@@ -531,9 +537,10 @@ PRAGMA user_version = 5;"
             )
         });
         let sql = format!(
-            "SELECT {} FROM files WHERE state = 'pending'{}{}
+            "SELECT {} FROM files WHERE state = 'pending'{}{}{}
              ORDER BY {}, mtime DESC LIMIT ?",
             Self::FILE_COLUMNS,
+            NOT_HELD,
             filter.as_deref().unwrap_or(""),
             self.scope_sql(),
             FileKind::INDEXING_ORDER_SQL,
@@ -572,7 +579,8 @@ PRAGMA user_version = 5;"
             )
         });
         let sql = format!(
-            "SELECT DISTINCT kind FROM files WHERE state = 'pending'{}{}",
+            "SELECT DISTINCT kind FROM files WHERE state = 'pending'{}{}{}",
+            NOT_HELD,
             filter.as_deref().unwrap_or(""),
             self.scope_sql(),
         );
@@ -590,8 +598,9 @@ PRAGMA user_version = 5;"
     /// (`unfinished`, IndexStore.swift:749).
     pub fn unfinished(&self) -> Result<Vec<FileRecord>> {
         let sql = format!(
-            "SELECT {} FROM files WHERE state = 'partial'{} ORDER BY {}, mtime DESC",
+            "SELECT {} FROM files WHERE state = 'partial'{}{} ORDER BY {}, mtime DESC",
             Self::FILE_COLUMNS,
+            NOT_HELD,
             self.scope_sql(),
             FileKind::INDEXING_ORDER_SQL,
         );
@@ -801,6 +810,8 @@ PRAGMA user_version = 5;"
         Ok(counts)
     }
 
+    /// The counters' pending total less the cancelled files (`held_queued`): the counters keep
+    /// counting a held file in its state, as they must for the Swift app.
     pub fn pending_count(&self) -> Result<i64> {
         let mut count = 0;
         if !self.scope_active() {
@@ -818,7 +829,7 @@ PRAGMA user_version = 5;"
                 Ok(())
             })?;
         }
-        Ok(count)
+        Ok(count - self.held_queued("pending")?.0)
     }
 
     pub fn unfinished_count(&self) -> Result<(i64, i64)> {
@@ -837,7 +848,29 @@ PRAGMA user_version = 5;"
                 Ok(())
             })?;
         }
-        Ok((files, left))
+        let (held, held_left) = self.held_queued("partial")?;
+        Ok((files - held, left - held_left))
+    }
+
+    /// The cancelled files in `state` (within the scope) and their pages/chunks left, by each
+    /// row's own counters term — what the counters reads subtract so they agree with the
+    /// filtered queue. A lookup over `queue_holds`, empty unless something was cancelled.
+    fn held_queued(&self, state: &str) -> Result<(i64, i64)> {
+        let mut out = (0, 0);
+        self.db.query(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM({}), 0) FROM queue_holds h JOIN files ON files.id = h.file
+                 WHERE files.state = ?{}",
+                partial_term("files.state", "files.info"),
+                self.scope_sql()
+            ),
+            vec![Sql::Text(state.to_string())],
+            |row| {
+                out = (row.int(0), row.int(1));
+                Ok(())
+            },
+        )?;
+        Ok(out)
     }
 
     // MARK: What the index services ask of the store (IndexService.swift)
@@ -960,7 +993,8 @@ PRAGMA user_version = 5;"
     pub fn full_pending_count(&self) -> Result<i64> {
         let mut count = 0;
         let sql = format!(
-            "SELECT COUNT(*) FROM files WHERE state = 'pending'{}",
+            "SELECT COUNT(*) FROM files WHERE state = 'pending'{}{}",
+            NOT_HELD,
             self.scope_sql()
         );
         self.db.query(&sql, [], |row| {
@@ -974,7 +1008,8 @@ PRAGMA user_version = 5;"
         let mut files = 0;
         let mut left = 0;
         let sql = format!(
-            "SELECT COUNT(*), SUM(MAX(0, CAST(json_extract(info, '$.read_end') AS INTEGER) - CAST(json_extract(info, '$.read_to') AS INTEGER))) FROM files WHERE state = 'partial'{}",
+            "SELECT COUNT(*), SUM(MAX(0, CAST(json_extract(info, '$.read_end') AS INTEGER) - CAST(json_extract(info, '$.read_to') AS INTEGER))) FROM files WHERE state = 'partial'{}{}",
+            NOT_HELD,
             self.scope_sql()
         );
         self.db.query(&sql, [], |row| {
