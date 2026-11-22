@@ -291,3 +291,59 @@ fn queue_cancel_holds_and_retry_gives_back() {
     let list = fixture.json(&["queue", "--json", "--state", "held"]);
     assert_eq!(list["items"].as_array().unwrap().len(), 0, "{list}");
 }
+
+/// Review M1: `--dry-run` never holds a write transaction while it walks and hashes. A large copy
+/// makes the dry run hash for a while; meanwhile another connection's `BEGIN IMMEDIATE` (no busy
+/// wait) must always succeed.
+#[test]
+fn a_dry_run_holds_no_write_transaction_while_it_hashes() {
+    let fixture = Fixture::new();
+    let big = fixture.root.join("big.txt");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&big).unwrap();
+        let block: Vec<u8> = (0..1 << 20)
+            .map(|i| b"abcdefghij klmnop\n"[i % 18])
+            .collect();
+        for _ in 0..8 {
+            file.write_all(&block).unwrap();
+        }
+    }
+    let first = fixture.recheck();
+    assert_eq!(first["added"], 6, "{first}");
+    fixture.mark_indexed();
+    std::fs::copy(&big, fixture.root.join("big copy.txt")).unwrap();
+    let root = fixture.root.to_string_lossy().into_owned();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_digup"))
+        .args(["recheck", &root, "--dry-run", "--json"])
+        .arg("--index")
+        .arg(&fixture.index)
+        .env("DIGUP_MODELS", &fixture.models)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the digup binary runs");
+    let db = fixture.db();
+    db.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let mut probes = 0;
+    let mut busy = 0;
+    while child.try_wait().unwrap().is_none() {
+        probes += 1;
+        match db.execute_batch("BEGIN IMMEDIATE") {
+            Ok(()) => db.execute_batch("ROLLBACK").unwrap(),
+            Err(_) => busy += 1,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["copied"], 1, "{report}");
+    assert_eq!(report["dry_run"], true, "{report}");
+    assert_eq!(busy, 0, "a writer was locked out {busy} of {probes} probes");
+    // Nothing written: the copy is still unknown.
+    let rows: i64 = fixture
+        .db()
+        .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 6);
+}

@@ -83,51 +83,42 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
         .map(|folder| folder.to_string_lossy().into_owned())
         .collect();
     // Recheck never starts the model: a run that needed it would be a bug, so it fails loudly.
-    let make_embedder: MakeEmbedder = Box::new(|| {
-        Err(digup_runtime::Error::worker(
-            "recheck never starts the model",
-        ))
-    });
     let options = walk_options(args, &store, code)?;
-    let mut indexer = Indexer::new(store, options, make_embedder).map_err(|e| e.to_string())?;
-    let summary = if dry_run {
-        // The whole sync inside a transaction that is rolled back: the report, nothing written.
-        let mut planned = None;
-        let mut failed = None;
-        let _ = indexer.store.db.transaction(|| {
-            match indexer.sync(&folders, &mut |_| {}) {
-                Ok(summary) => planned = Some(summary),
-                Err(e) => failed = Some(e.to_string()),
-            }
-            Err::<(), _>(digup_core::Error::Failure("dry run".to_string()))
-        });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        planned.ok_or("the dry run made no report")?
+    let index_file = store.file.to_string_lossy().into_owned();
+    let (report, queued, queued_paths) = if dry_run {
+        // The plan alone, no write transaction (review M1): the walk and the hashing run with
+        // nothing held, and the plan is the report.
+        let dry = dry_plan(&store, &options, &folders).map_err(|e| e.to_string())?;
+        let shown: Vec<String> = dry.queued.iter().take(list as usize).cloned().collect();
+        (dry.report, dry.queued.len(), shown)
     } else {
+        // Recheck never starts the model: a run that needed it would be a bug, so it fails loudly.
+        let make_embedder: MakeEmbedder = Box::new(|| {
+            Err(digup_runtime::Error::worker(
+                "recheck never starts the model",
+            ))
+        });
+        let mut indexer = Indexer::new(store, options, make_embedder).map_err(|e| e.to_string())?;
         let summary = indexer
             .sync(&folders, &mut |_| {})
             .map_err(|e| e.to_string())?;
         adopt_roots(&indexer.store, &folders, code, &summary.report.to_json())
             .map_err(|e| e.to_string())?;
         adopt_walk_options(&indexer.store, &indexer.options)?;
-        summary
+        let shown = paths_of(&indexer.store, &summary.queued, list).map_err(|e| e.to_string())?;
+        indexer.finish();
+        (summary.report, summary.queued.len(), shown)
     };
-    let queued_paths =
-        paths_of(&indexer.store, &summary.queued, list).map_err(|e| e.to_string())?;
     let home = std::env::var("HOME").unwrap_or_default();
-    let index_file = indexer.store.file.to_string_lossy().into_owned();
-    indexer.finish();
     drop(lock);
-    let report = &summary.report;
+    let report = &report;
     if args.flag("--json") {
         let mut row: Map<String, Value> =
             serde_json::from_str(&report.to_json()).unwrap_or_default();
         row.insert("ran".into(), json!("here"));
         row.insert("dry_run".into(), json!(dry_run));
         row.insert("index".into(), json!(index_file));
-        row.insert("queued".into(), json!(summary.queued.len()));
+        row.insert("queued".into(), json!(queued));
         row.insert("queued_paths".into(), json!(queued_paths));
         row.insert("missing_roots".into(), json!(missing));
         row.insert(
@@ -163,17 +154,17 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
     if dry_run {
         println!("dry run: nothing was changed");
     }
-    if summary.queued.is_empty() {
+    if queued == 0 {
         println!("queued: nothing (nothing needs reading again)");
     } else {
         println!(
             "queued: {} to read (`digup index` or the app indexes them; recheck never starts the model)",
-            formats::number(summary.queued.len() as i64)
+            formats::number(queued as i64)
         );
         for path in &queued_paths {
             println!("  {}", formats::tilde(path, &home));
         }
-        let more = summary.queued.len() as i64 - queued_paths.len() as i64;
+        let more = queued as i64 - queued_paths.len() as i64;
         if more > 0 {
             println!("  … and {} more (--list N)", formats::number(more));
         }
@@ -376,6 +367,101 @@ fn has_files(store: &IndexStore) -> digup_core::db::Result<bool> {
         Ok(())
     })?;
     Ok(any)
+}
+
+/// What a sync would do, planned without writing (`--dry-run`).
+struct DryRun {
+    report: digup_core::reconcile::RecheckReport,
+    /// The paths the sync would queue (new or changed bytes), in plan order.
+    queued: Vec<String>,
+}
+
+/// `Indexer::sync`'s plan half (crawl, the rows under the walked folders, the reconcile with the
+/// same hash rules), with nothing written and no transaction held: reads only.
+fn dry_plan(
+    store: &IndexStore,
+    options: &digup_core::options::IndexOptions,
+    folders: &[PathBuf],
+) -> digup_core::db::Result<DryRun> {
+    use digup_core::paths;
+    use digup_core::reconcile::{self, Action};
+    let crawl = digup_core::crawler::crawl(folders, options, &mut |_| {});
+    let root_paths: Vec<String> = folders
+        .iter()
+        .map(|root| paths::standardize(&root.to_string_lossy()))
+        .collect();
+    let existing = store.files_under(&root_paths)?;
+    let vanished: Vec<String> = root_paths
+        .iter()
+        .filter(|path| !std::path::Path::new(path).exists())
+        .map(|path| paths::bound(path))
+        .collect();
+    let dataless: Vec<String> = crawl.dataless.iter().map(|(p, _, _)| p.clone()).collect();
+    let mut lookup = ReadOnlyHashes { store, error: None };
+    let plan = reconcile::plan(
+        &crawl.candidates,
+        &existing,
+        &dataless,
+        &vanished,
+        &mut lookup,
+    );
+    if let Some(error) = lookup.error {
+        return Err(error);
+    }
+    let queued = plan
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Changed { at, .. } | Action::Added { at, .. } => {
+                Some(crawl.candidates[*at].path.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    Ok(DryRun {
+        report: plan.report,
+        queued,
+    })
+}
+
+/// The indexer's hash lookup (`indexer.rs` `DiskHashes`), for the dry run: the stored hash when
+/// it was taken at the row's stat, else the file read whole.
+struct ReadOnlyHashes<'a> {
+    store: &'a IndexStore,
+    error: Option<digup_core::db::Error>,
+}
+
+impl digup_core::reconcile::HashLookup for ReadOnlyHashes<'_> {
+    fn stored(&mut self, row: &digup_core::FileRecord) -> Option<String> {
+        match self.store.content_of(row.id) {
+            Ok(Some(c)) if c.file_size == row.size && (c.file_mtime - row.mtime).abs() < 0.001 => {
+                c.hash
+            }
+            Ok(_) => None,
+            Err(error) => {
+                self.error.get_or_insert(error);
+                None
+            }
+        }
+    }
+
+    fn live(&mut self, path: &str, size: i64, mtime: f64) -> digup_core::reconcile::Hashed {
+        use digup_core::content_hash::FullHash;
+        use digup_core::reconcile::Hashed;
+        let info = digup_core::crawler::FileInfo {
+            is_regular: true,
+            size,
+            mtime,
+            inode: 0,
+            device: 0,
+            dataless: false,
+        };
+        match digup_core::content_hash::full(path, &info) {
+            Ok(FullHash::Hash(hash)) => Hashed::Hash(hash),
+            Ok(FullHash::Unstable) => Hashed::Unstable,
+            Ok(FullHash::Refused) | Err(_) => Hashed::Unavailable,
+        }
+    }
 }
 
 /// The paths of up to `limit` of `ids`, in `ids`' order.
