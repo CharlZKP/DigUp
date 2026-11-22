@@ -511,7 +511,7 @@ fn rule15_a_known_file_gone_dataless_is_kept_and_never_read() {
     let p = plan(
         &[cand("/r/copy", 10, 3.0, 1, 9)],
         &[row(1, "/r/cloud", 10, 1.0, 1, 5)],
-        &["/r/cloud".to_string()],
+        &[("/r/cloud".to_string(), 10, 1.0)],
         &[],
         &mut fake,
     );
@@ -574,4 +574,68 @@ fn the_report_serializes_its_counts() {
     let json = p.report.to_json();
     assert!(json.contains("\"added\":1"), "{json}");
     assert!(json.contains("\"copied\":0"), "{json}");
+}
+
+/// M2: a folder of online-only files moved (here, or on another device, arriving as
+/// placeholders): the rows and their vectors follow by name, size and mtime, with no read.
+#[test]
+fn a_moved_placeholder_keeps_its_row_by_name_size_and_mtime() {
+    let mut fake = Fake::default();
+    fake.never.insert("/r/new/report.txt".into());
+    fake.stored.insert(1, "aa".into());
+    let p = plan(
+        &[],
+        &[row(1, "/r/old/report.txt", 10, 1.0, 1, 5)],
+        &[("/r/new/report.txt".to_string(), 10, 1.0)],
+        &[],
+        &mut fake,
+    );
+    assert_eq!(p.actions, vec![Action::MovedDataless { id: 1, to: 0 }]);
+    assert_eq!((p.report.moved, p.report.removed), (1, 0));
+    assert!(fake.live_calls.is_empty());
+}
+
+/// Not proven the same: another name, another stat, or two vanished rows that fit equally.
+#[test]
+fn a_placeholder_is_a_move_only_of_one_row_with_its_name_and_stat() {
+    let mut fake = Fake::default();
+    let p = plan(
+        &[],
+        &[
+            row(1, "/r/a/report.txt", 10, 1.0, 1, 5),
+            row(2, "/r/b/report.txt", 10, 1.0, 1, 6),
+            row(3, "/r/c/notes.txt", 20, 1.0, 1, 7),
+            row(4, "/r/d/plan.txt", 30, 1.0, 1, 8),
+        ],
+        &[
+            ("/r/new/report.txt".to_string(), 10, 1.0),
+            ("/r/new/other.txt".to_string(), 20, 1.0),
+            ("/r/new/plan.txt".to_string(), 30, 2.0),
+        ],
+        &[],
+        &mut fake,
+    );
+    assert_eq!(
+        p.actions,
+        vec![
+            Action::Removed { id: 1 },
+            Action::Removed { id: 2 },
+            Action::Removed { id: 3 },
+            Action::Removed { id: 4 },
+        ]
+    );
+}
+
+/// A file moved by identity or content claims its row before a placeholder could.
+#[test]
+fn a_readable_move_wins_over_a_placeholder_of_the_same_name() {
+    let mut fake = Fake::default();
+    let p = plan(
+        &[cand("/r/x/report.txt", 10, 1.0, 1, 5)],
+        &[row(1, "/r/old/report.txt", 10, 1.0, 1, 5)],
+        &[("/r/y/report.txt".to_string(), 10, 1.0)],
+        &[],
+        &mut fake,
+    );
+    assert_eq!(p.actions, vec![Action::Moved { id: 1, at: 0 }]);
 }

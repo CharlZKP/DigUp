@@ -337,7 +337,6 @@ impl Indexer {
             .filter(|path| !Path::new(path).exists())
             .map(|path| paths::bound(path))
             .collect();
-        let dataless: Vec<String> = crawl.dataless.iter().map(|(p, _, _)| p.clone()).collect();
         let mut lookup = DiskHashes {
             store: &self.store,
             error: None,
@@ -345,7 +344,7 @@ impl Indexer {
         let plan = reconcile::plan(
             &crawl.candidates,
             &existing,
-            &dataless,
+            &crawl.dataless,
             &vanished,
             &mut lookup,
         );
@@ -436,6 +435,12 @@ impl Indexer {
                         summary.added += 1;
                     }
                     Action::Deferred { .. } => summary.deferred += 1,
+                    Action::MovedDataless { id, to } => {
+                        // Moved while online-only: re-pathed, its vectors kept; never read.
+                        self.store.move_file(*id, &crawl.dataless[*to].0)?;
+                        hold_dataless(&self.store, *id)?;
+                        summary.moved += 1;
+                    }
                     Action::KeptDataless { id } => {
                         // Still queued: held, so the helper doesn't open (download) it.
                         hold_dataless(&self.store, *id)?;

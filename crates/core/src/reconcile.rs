@@ -18,7 +18,9 @@
 //!   or a present file that can be read). Most media sizes are unique, so most walks read
 //!   nothing. Each file is read at most once per plan; each row's stored hash is asked once.
 //! - **Never read a placeholder.** Dataless (online-only) files are not candidates; their rows
-//!   are kept untouched and only their stored hash may be used.
+//!   are kept untouched and only their stored hash may be used. A placeholder at a new path is
+//!   a row that vanished with the same file name, size and mtime when exactly one fits (a moved
+//!   online-only folder); it is re-pathed unread.
 //! - **Never one row onto two files, never two rows onto one file.** A row is claimed by at most
 //!   one move; a second file with the same bytes is a copy of it, and an ambiguous identity (two
 //!   vanished rows with one identity: hard links) is decided by content instead.
@@ -78,6 +80,9 @@ pub enum Action {
     Deferred { id: Option<i64>, at: usize },
     /// A known file that is now an online-only placeholder: kept, not read.
     KeptDataless { id: i64 },
+    /// A vanished row found at a new path as an online-only placeholder (`to`: its place in
+    /// `dataless`), by name, size and mtime: re-pathed, never read.
+    MovedDataless { id: i64, to: usize },
     /// Not seen, not matched, not under a root that vanished mid-walk.
     Removed { id: i64 },
 }
@@ -117,8 +122,8 @@ impl RecheckReport {
     }
 }
 
-/// The decisions in crawl order (one per candidate), then the kept and removed rows in the order
-/// `existing` listed them.
+/// The decisions in crawl order (one per candidate), then moved placeholders in `dataless` order,
+/// then the kept and removed rows in the order `existing` listed them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub actions: Vec<Action>,
@@ -142,6 +147,11 @@ enum Status {
 
 fn identity(device: u64, inode: u64) -> Option<(u64, u64)> {
     (device != 0 || inode != 0).then_some((device, inode))
+}
+
+/// The last path component (either separator: the index stores Windows paths as they are).
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 fn same_time(a: f64, b: f64) -> bool {
@@ -228,16 +238,18 @@ impl Planner<'_> {
 }
 
 /// Decides what a sync does with `candidates` (the crawl) against `existing` (the index's rows
-/// under the crawled roots). `dataless`: paths the crawl left out as online-only placeholders;
+/// under the crawled roots). `dataless`: `(path, size, mtime)` of the files the crawl left out as
+/// online-only placeholders (`CrawlReport::dataless`);
 /// `keep_under`: path prefixes (folder bounds) of roots that vanished mid-walk, whose rows stay.
 pub fn plan(
     candidates: &[Candidate],
     existing: &[FileRecord],
-    dataless: &[String],
+    dataless: &[(String, i64, f64)],
     keep_under: &[String],
     hashes: &mut dyn HashLookup,
 ) -> Plan {
-    let dataless: HashSet<&str> = dataless.iter().map(String::as_str).collect();
+    let placeholders = dataless;
+    let dataless: HashSet<&str> = dataless.iter().map(|(path, _, _)| path.as_str()).collect();
     let seen: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     let mut by_path: HashMap<&str, usize> = HashMap::new();
     let mut by_identity: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
@@ -416,9 +428,45 @@ pub fn plan(
     }
 
     let mut out: Vec<Action> = actions.into_iter().flatten().collect();
+
+    // Placeholders at new paths (an online-only folder moved, or moved on another device): a
+    // vanished row no readable file claimed, with the same file name, size and mtime and no
+    // other row fitting as well, is that file re-pathed. Nothing can be read to prove it, so
+    // all three must agree and the match must be the only one.
+    for (to, (path, size, mtime)) in placeholders.iter().enumerate() {
+        if by_path.contains_key(path.as_str()) {
+            continue;
+        }
+        let name = file_name(path);
+        let fits: Vec<usize> = by_size
+            .get(size)
+            .map(|rows| {
+                rows.iter()
+                    .copied()
+                    .filter(|&index| {
+                        let row = &existing[index];
+                        p.status[index] == Status::Unseen
+                            && !p.claimed.contains(&index)
+                            && same_time(row.mtime, *mtime)
+                            && file_name(&row.path) == name
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let [index] = fits[..] {
+            p.claimed.insert(index);
+            p.status[index] = Status::Kept;
+            out.push(Action::MovedDataless {
+                id: existing[index].id,
+                to,
+            });
+        }
+    }
     for (index, row) in existing.iter().enumerate() {
         match p.status[index] {
-            Status::Kept => out.push(Action::KeptDataless { id: row.id }),
+            Status::Kept if !p.claimed.contains(&index) => {
+                out.push(Action::KeptDataless { id: row.id })
+            }
             Status::Unseen
                 if !p.claimed.contains(&index)
                     && !keep_under
@@ -449,6 +497,7 @@ pub fn plan(
             Action::Added { .. } => report.added += 1,
             Action::Deferred { .. } => report.deferred += 1,
             Action::KeptDataless { .. } => report.kept_dataless += 1,
+            Action::MovedDataless { .. } => report.moved += 1,
             Action::Removed { .. } => report.removed += 1,
         }
     }

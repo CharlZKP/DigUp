@@ -513,3 +513,36 @@ fn a_queued_file_that_went_online_only_is_held_until_it_is_back() {
         "downloaded again: queued again"
     );
 }
+
+/// M2: online-only files moved (a OneDrive folder reorganised, or moved on another device): the
+/// rows and vectors follow to the new paths, nothing is read, removed or queued.
+#[test]
+fn a_moved_placeholder_keeps_its_row_and_vectors() {
+    let fx = Fixture::new();
+    fx.write("old/report.txt", BODY);
+    fx.pass();
+    let first = fx.calls();
+    let before = fx.segments();
+    std::fs::create_dir_all(fx.root.join("new")).unwrap();
+    std::fs::rename(
+        fx.root.join("old/report.txt"),
+        fx.root.join("new/report.txt"),
+    )
+    .unwrap();
+
+    let indexer = fx.indexer();
+    let s = indexer
+        .apply_crawl(
+            std::slice::from_ref(&fx.root),
+            fx.crawl_with_placeholders(&["new/report.txt"]),
+        )
+        .expect("sync over the moved placeholder");
+    assert_eq!((s.moved, s.removed, s.added), (1, 0, 0), "{:?}", s.report);
+    assert!(s.queued.is_empty());
+    assert_eq!(s.report.hashed, 0, "a placeholder is never read");
+    assert_eq!(
+        fx.segments().get("new/report.txt"),
+        before.get("old/report.txt")
+    );
+    assert_eq!(fx.calls(), first);
+}
