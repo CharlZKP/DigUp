@@ -1,6 +1,6 @@
 ---
 name: digup
-description: Search and retrieve local source code, PDFs, documents, screenshots, images, audio transcripts, and video frames using the DigUp local semantic + keyword search index (EmbeddingGemma 2 + SQLite FTS5). Use when searching across codebases or inside the current repo by meaning ("where do we retry with backoff?", "how are embeddings quantized?"), finding symbol definitions across repos, or looking up local PDFs, notes, screenshots, or recordings.
+description: Search and retrieve local source code, PDFs, documents, screenshots, images, audio recordings, and videos using the DigUp local semantic + keyword search index (EmbeddingGemma 2 + SQLite FTS5). Use when searching across codebases or inside the current repo by meaning ("where do we retry with backoff?", "how are embeddings quantized?"), finding symbol definitions across repos, or looking up local PDFs, notes, screenshots, or recordings.
 ---
 
 # DigUp CLI (`digup`)
@@ -13,7 +13,7 @@ DigUp is a local multimodal semantic + keyword search engine for macOS, Windows 
 
 The indexes:
 
-1. **Main index (`index.sqlite`, default)**: Screenshots, images, PDFs (with page numbers), documents (`.md`, `.txt`, `.docx`, `.pptx`, `.xlsx`, `.rtf`, `.html`), audio recordings (Whisper transcripts with timestamps), and videos (frames + transcripts with timestamps).
+1. **Main index (`index.sqlite`, default)**: Screenshots, images, PDFs (with page numbers), documents (`.md`, `.txt`, `.docx`, `.pptx`, `.xlsx`, `.rtf`, `.html`), audio recordings (the sound itself embedded in timestamped windows), and videos (keyframes plus sound windows, timestamped). No transcripts are made: audio and video match by meaning only, so `--keyword` does not find words spoken in them and `--text` has no text to print for those segments.
 2. **Code index (`code.sqlite`, `--code`)**: Source code, configs, shell scripts, and Jupyter notebooks across indexed repositories, chunked at blank-line boundaries into ~45-line stretches (`loc`..`loc_end`) with automatic definition line detection (`focus`).
 
 Every search blends **vector similarity** (768-d Matryoshka embeddings from EmbeddingGemma 2, normalized to a per-query z-score across the index) with **SQLite FTS5 BM25 keyword search** and **symbol definition ranking**.
@@ -82,7 +82,8 @@ digup status --code --here
 | `--text` | Print the full stored text of each matched segment (numbered by source line for code). |
 | `--keyword` | Fast FTS5 keyword + symbol definition search only (skips loading GGUF model and vectors). |
 | `--strong` | Keep only strong hits (scores $\ge 0.5\times$ the top result's score; hides weaker tail matches). |
-| `--json` | Output structured JSON array. |
+| `--json` | Output structured JSON array. On Windows, when stdout is not a console (piped or captured, e.g. PowerShell `ConvertFrom-Json`, Python `subprocess`), non-ASCII characters are written as `\uXXXX` escapes (surrogate pairs past U+FFFF) so the reader's code page cannot garble them; any JSON parser returns the original strings. |
+| `--ascii` | Force that pure-ASCII `--json` form on any OS (also `DIGUP_JSON_ASCII=1`; `DIGUP_JSON_ASCII=0` keeps raw UTF-8). Applies to `search`, `show` and `status`. |
 | `--zgate <float>` | Minimum z-score threshold for semantic matches (default `2.0`; `--z-gate` also accepted). |
 | `--word-weight <float>` | Weight given to keyword rank vs semantic z-score (default `1.2`). |
 
@@ -130,7 +131,7 @@ When `--json` is passed to `digup search`, each element in the returned array ha
 }
 ```
 
-- `path`: Absolute path on disk.
+- `path`: Absolute path on disk. Files deleted since they were indexed are left out of the results.
 - `loc` / `loc_end`:
   - `code`: 1-based start and end line numbers (`lines 133–182`), or notebook cell numbers (`segment == "cells"`).
   - `pdf`: 1-based page number.
