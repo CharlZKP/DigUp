@@ -81,9 +81,28 @@ CREATE TABLE IF NOT EXISTS requests(
     done REAL
 );";
 
+/// How long an open waits for the database to add missing side tables (`ensure_briefly`).
+const OPEN_WAIT_MS: u64 = 250;
+
+/// `IndexStore::open`'s attempt: true when the side tables are there (two reads, the usual
+/// case) or could be added without waiting more than [`OPEN_WAIT_MS`] for a writer; false on a
+/// busy or read-only index, which then opens without them (L8: a reader never waits its whole
+/// busy timeout, nor fails, for tables it doesn't need).
+pub fn ensure_briefly(db: &Database) -> bool {
+    if matches!((stamped(db), objects_present(db)), (Ok(v), Ok(true)) if v >= EXT_VERSION) {
+        return true;
+    }
+    if db.set_busy_timeout_ms(OPEN_WAIT_MS).is_err() {
+        return false;
+    }
+    let made = ensure(db).is_ok();
+    let _ = db.set_busy_timeout_ms(crate::db::BUSY_TIMEOUT_MS);
+    made
+}
+
 /// Creates the side tables when missing and stamps `ext_version` (never lowering a newer stamp).
-/// Called by `IndexStore::open` after the engine's migration. Cheap when already applied: two
-/// reads, no write transaction.
+/// For writers (`IndexStore::ensure_ext`); an open uses [`ensure_briefly`]. Cheap when already
+/// applied: two reads, no write transaction.
 pub fn ensure(db: &Database) -> Result<()> {
     if stamped(db)? >= EXT_VERSION && objects_present(db)? {
         return Ok(());
@@ -495,5 +514,60 @@ impl IndexStore {
             [],
         )?;
         Ok(self.db.conn().changes() as i64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use crate::index_store::{IndexStore, MAIN_FILE};
+
+    /// An index an older build made (no side tables), while that build's helper holds the
+    /// write lock, or on a share this user can't write.
+    fn older_index(dir: &std::path::Path) {
+        let store = IndexStore::open(dir, MAIN_FILE).expect("an index");
+        for table in super::EXT_TABLES.iter().rev() {
+            store
+                .db
+                .execute(&format!("DROP TABLE {table}"))
+                .expect("drop a side table");
+        }
+        store
+            .db
+            .execute("DELETE FROM meta WHERE key = 'ext_version'")
+            .expect("unstamp");
+    }
+
+    /// L8: opening an index (a search, `digup status`) writes nothing it must wait for. An
+    /// older index whose writer is busy opens at once, without the side tables, and its reads
+    /// (search, counts, the queue) work; a writer (`ensure_ext`) still adds them.
+    #[test]
+    fn a_reader_opens_an_older_index_its_writer_holds_without_waiting() {
+        let tmp = tempfile::tempdir().expect("a temp folder");
+        older_index(tmp.path());
+        let writer = rusqlite::Connection::open(tmp.path().join(MAIN_FILE)).expect("a writer");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("the writer's lock");
+
+        let started = Instant::now();
+        let store = IndexStore::open(tmp.path(), MAIN_FILE).expect("a reader opens");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?} for the writer",
+            started.elapsed()
+        );
+        assert_eq!(store.pending_count().expect("counts read"), 0);
+        assert!(store
+            .pending(None, None)
+            .expect("the queue reads")
+            .is_empty());
+        store.counts().expect("status reads");
+
+        writer.execute_batch("COMMIT").expect("the writer is done");
+        store.ensure_ext().expect("a writer adds the side tables");
+        assert_eq!(super::stamped(&store.db).unwrap(), super::EXT_VERSION);
+        assert_eq!(store.pending_count().expect("counts read"), 0);
     }
 }

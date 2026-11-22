@@ -5,7 +5,7 @@
 //! the rows that describe them). At this scale brute-force search over an in-memory copy is a few
 //! milliseconds; no vector database is needed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,9 @@ pub struct IndexStore {
     pub db: Database,
     scope: RefCell<Option<Vec<String>>>,
     scope_sql: RefCell<String>,
+    /// The side tables (`ext.rs`) are there. An older index opened while its writer is busy,
+    /// or read-only, has none: its reads skip the holds, its writers add them (`ensure_ext`).
+    ext: Cell<bool>,
 }
 
 impl IndexStore {
@@ -62,10 +65,32 @@ impl IndexStore {
             db,
             scope: RefCell::new(None),
             scope_sql: RefCell::new(String::new()),
+            ext: Cell::new(false),
         };
         store.migrate()?;
-        crate::ext::ensure(&store.db)?;
+        // Opening never waits on a writer for the side tables (a search, `digup status`): when
+        // they are missing it tries briefly, and else reads without them (L8).
+        store.ext.set(crate::ext::ensure_briefly(&store.db));
         Ok(store)
+    }
+
+    /// Creates the side tables (`ext.rs`) if this index lacks them, waiting for the database as
+    /// any write does. For writers.
+    pub fn ensure_ext(&self) -> Result<()> {
+        if !self.ext.get() {
+            crate::ext::ensure(&self.db)?;
+            self.ext.set(true);
+        }
+        Ok(())
+    }
+
+    /// The `queue_holds` filter, or nothing on an index without the side tables (no holds).
+    fn not_held(&self) -> &'static str {
+        if self.ext.get() {
+            NOT_HELD
+        } else {
+            ""
+        }
     }
 
     // MARK: Migration (IndexStore.swift:202)
@@ -540,7 +565,7 @@ PRAGMA user_version = 5;"
             "SELECT {} FROM files WHERE state = 'pending'{}{}{}
              ORDER BY {}, mtime DESC LIMIT ?",
             Self::FILE_COLUMNS,
-            NOT_HELD,
+            self.not_held(),
             filter.as_deref().unwrap_or(""),
             self.scope_sql(),
             FileKind::INDEXING_ORDER_SQL,
@@ -580,7 +605,7 @@ PRAGMA user_version = 5;"
         });
         let sql = format!(
             "SELECT DISTINCT kind FROM files WHERE state = 'pending'{}{}{}",
-            NOT_HELD,
+            self.not_held(),
             filter.as_deref().unwrap_or(""),
             self.scope_sql(),
         );
@@ -600,7 +625,7 @@ PRAGMA user_version = 5;"
         let sql = format!(
             "SELECT {} FROM files WHERE state = 'partial'{}{} ORDER BY {}, mtime DESC",
             Self::FILE_COLUMNS,
-            NOT_HELD,
+            self.not_held(),
             self.scope_sql(),
             FileKind::INDEXING_ORDER_SQL,
         );
@@ -857,6 +882,9 @@ PRAGMA user_version = 5;"
     /// filtered queue. A lookup over `queue_holds`, empty unless something was cancelled.
     fn held_queued(&self, state: &str) -> Result<(i64, i64)> {
         let mut out = (0, 0);
+        if !self.ext.get() {
+            return Ok(out);
+        }
         self.db.query(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM({}), 0) FROM queue_holds h JOIN files ON files.id = h.file
@@ -994,7 +1022,7 @@ PRAGMA user_version = 5;"
         let mut count = 0;
         let sql = format!(
             "SELECT COUNT(*) FROM files WHERE state = 'pending'{}{}",
-            NOT_HELD,
+            self.not_held(),
             self.scope_sql()
         );
         self.db.query(&sql, [], |row| {
@@ -1009,7 +1037,7 @@ PRAGMA user_version = 5;"
         let mut left = 0;
         let sql = format!(
             "SELECT COUNT(*), SUM(MAX(0, CAST(json_extract(info, '$.read_end') AS INTEGER) - CAST(json_extract(info, '$.read_to') AS INTEGER))) FROM files WHERE state = 'partial'{}{}",
-            NOT_HELD,
+            self.not_held(),
             self.scope_sql()
         );
         self.db.query(&sql, [], |row| {

@@ -262,6 +262,10 @@ impl Indexer {
         options: IndexOptions,
         make_embedder: MakeEmbedder,
     ) -> std::io::Result<Self> {
+        // A writer needs the side tables, which an open may have left out (a busy older index).
+        store
+            .ensure_ext()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let scratch = std::env::temp_dir()
             .join(format!("DigUp-{}", std::process::id()))
             .join(uuid_string());
