@@ -9,7 +9,19 @@ digup: search your files by meaning (DigUp developer CLI)
   digup show <segment-id | file>... [--code | --all] [--json]
                                           read the full indexed text of a matched segment or file
   digup status [--code | --all] [--in DIR]... [--here] [--json]
-                                          what's in the index
+                                          what's in the index, the queue, each folder's progress and the
+                                          running indexer (paused, current file, heartbeat)
+  digup recheck [<folder>...] [--code] [--dry-run] [--list N] [--wait] [--json]
+                                          look again: added, removed, moved, copied, changed files and
+                                          folders; only new or changed bytes are queued, never the model
+                                          (default: the index's folders; with an indexer running, it is
+                                          queued for that indexer, --wait waits for its answer)
+  digup queue [list] [--state S,S] [--in DIR]... [-n 50] [--json]
+                                          the indexing queue (running, queued, held, failed; --state all)
+  digup queue pause | resume              hold or resume indexing on every indexer of this index
+  digup queue cancel --in DIR... | --all  hold the queued files there until retried
+  digup queue retry [--failed | --cancelled] [--in DIR]...
+                                          failed files back into the queue, held ones released
   digup speed [--model [--if-needed] [--when-quiet S] [--tries N]] [--json]
                                           this machine's speed next to the M4 Pro behind the estimates, and
                                           what indexing has measured here (costs.json in the index folder);
@@ -35,12 +47,12 @@ Options:
   --code               estimate, index, search or show the code index (code.sqlite in the index folder):
                        source files, their repos' docs and notebooks, minus what git ignores
   --all                search, show or inspect both the main index and the code index together
-  --in DIR             scope search or status to files inside this folder or file path (repeatable)
+  --in DIR             scope search, status or queue to files inside this folder or file path (repeatable)
   --here, -C           scope search or status to the current working directory (resolves git worktrees)
   --text               include the full matched segment text (page, passage, OCR or code lines) in search output
   --keyword            keyword-only search (FTS5 + symbol definition lookup, skips loading the embedding model)
   --strong             omit weaker tail matches (below 0.5× the top hit's score)
-  --ascii              search, show and status --json as pure ASCII: non-ASCII as \uXXXX, `/` unescaped
+  --ascii              search, show, status, recheck and queue --json as pure ASCII: non-ASCII as \uXXXX, `/` unescaped
                        (any JSON parser reads it back unchanged); the default on Windows when stdout is
                        not a console (a pipe PowerShell or Python would decode in the code page);
                        DIGUP_JSON_ASCII=1 turns it on anywhere, DIGUP_JSON_ASCII=0 keeps raw UTF-8

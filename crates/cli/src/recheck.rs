@@ -1,0 +1,319 @@
+//! `digup recheck` (plan R12, §2.6; goals 4-6): walk the folders again and reconcile the index
+//! with them — added, removed, moved, copied, changed, touched — without reading anything into
+//! the model. Only files whose bytes changed (or are new) are queued; moves keep their rows and
+//! vectors, copies get the source's vectors (`Indexer::sync`, `digup_core::reconcile`). What it
+//! queues is indexed later by the app's helper or `digup index`. No Swift counterpart: a DigUp-RS
+//! extension.
+//!
+//! The writer lock (`digup_core::writer_lock`, §2.5) decides where it runs:
+//! - free: here, holding the lock for the walk and the write;
+//! - held (the app's `index-service` or a `digup index` run): a `requests` row is posted for that
+//!   indexer (the request protocol below) and the verb says "queued for the running indexer";
+//!   `--wait` polls the row's `result` for up to ten minutes.
+//!
+//! The request protocol (the `requests` table, `digup_core::ext`): a row is one of the
+//! index-service's stdin commands split at its first space — `op` the command, `arg` the rest or
+//! NULL — posted with `state = 'new'` and `created` = Unix seconds. The indexer that takes it sets
+//! `state` (`running`, then `done` or `failed`), `result` (for `recheck`: the `RecheckReport` JSON)
+//! and `done`. `digup recheck` posts `recheck` (arg NULL) or `recheck` `code` (with `--code`);
+//! the indexer rechecks its own folders. `digup queue` posts `queue` rows as a nudge only (see
+//! `queue.rs`).
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use digup_core::writer_lock::{LockError, WriterLock};
+use digup_core::{IndexStore, Sql};
+use serde_json::{json, Map, Value};
+
+use super::{folder_url, formats, json_text, Arguments};
+
+/// What the verb prints when the running indexer will do the recheck.
+pub(crate) const QUEUED_FOR_INDEXER: &str = "queued for the running indexer";
+
+/// How long `--wait` waits for the running indexer's answer.
+const WAIT_LIMIT: Duration = Duration::from_secs(600);
+const WAIT_POLL: Duration = Duration::from_millis(250);
+
+/// Example paths listed per report by default (`--list N`).
+const DEFAULT_LIST: i64 = 10;
+
+pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
+    use digup_runtime::indexer::{Indexer, MakeEmbedder};
+    let code = args.flag("--code");
+    let dry_run = args.flag("--dry-run");
+    let list = args
+        .value("--list")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_LIST)
+        .max(0);
+    let index_folder = args.index_folder();
+    let store = IndexStore::open(&index_folder, args.store_file()).map_err(|e| e.to_string())?;
+    let named: Vec<PathBuf> = args.positional[1..].iter().map(|p| folder_url(p)).collect();
+    let folders: Vec<PathBuf> = if named.is_empty() {
+        store
+            .roots()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|root| root.code == code)
+            .map(|root| PathBuf::from(root.path))
+            .collect()
+    } else {
+        named.clone()
+    };
+    if folders.is_empty() {
+        return Err(
+            "which folders? e.g. digup recheck ~/Pictures (this index has no folders yet)"
+                .to_string(),
+        );
+    }
+    let lock = match WriterLock::try_acquire(&index_folder) {
+        Ok(lock) => lock,
+        Err(LockError::Busy { .. }) if dry_run => {
+            return Err(
+                "another DigUp indexer holds this index; --dry-run needs it free".to_string(),
+            )
+        }
+        Err(LockError::Busy { .. }) => return post(args, &store, code, &named),
+        Err(e) => return Err(e.to_string()),
+    };
+    let missing: Vec<String> = folders
+        .iter()
+        .filter(|folder| !folder.is_dir())
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .collect();
+    // Recheck never starts the model: a run that needed it would be a bug, so it fails loudly.
+    let make_embedder: MakeEmbedder = Box::new(|| {
+        Err(digup_runtime::Error::worker(
+            "recheck never starts the model",
+        ))
+    });
+    let mut options = args.options();
+    options.code = code;
+    let mut indexer = Indexer::new(store, options, make_embedder).map_err(|e| e.to_string())?;
+    let summary = if dry_run {
+        // The whole sync inside a transaction that is rolled back: the report, nothing written.
+        let mut planned = None;
+        let mut failed = None;
+        let _ = indexer.store.db.transaction(|| {
+            match indexer.sync(&folders, &mut |_| {}) {
+                Ok(summary) => planned = Some(summary),
+                Err(e) => failed = Some(e.to_string()),
+            }
+            Err::<(), _>(digup_core::Error::Failure("dry run".to_string()))
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        planned.ok_or("the dry run made no report")?
+    } else {
+        let summary = indexer
+            .sync(&folders, &mut |_| {})
+            .map_err(|e| e.to_string())?;
+        adopt_roots(&indexer.store, &folders, code, &summary.report.to_json())
+            .map_err(|e| e.to_string())?;
+        summary
+    };
+    let queued_paths =
+        paths_of(&indexer.store, &summary.queued, list).map_err(|e| e.to_string())?;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let index_file = indexer.store.file.to_string_lossy().into_owned();
+    indexer.finish();
+    drop(lock);
+    let report = &summary.report;
+    if args.flag("--json") {
+        let mut row: Map<String, Value> =
+            serde_json::from_str(&report.to_json()).unwrap_or_default();
+        row.insert("ran".into(), json!("here"));
+        row.insert("dry_run".into(), json!(dry_run));
+        row.insert("index".into(), json!(index_file));
+        row.insert("queued".into(), json!(summary.queued.len()));
+        row.insert("queued_paths".into(), json!(queued_paths));
+        row.insert("missing_roots".into(), json!(missing));
+        row.insert(
+            "folders".into(),
+            json!(folders
+                .iter()
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()),
+        );
+        println!("{}", json_text(args, &Value::Object(row)));
+        return Ok(());
+    }
+    println!("index: {}", formats::tilde(&index_file, &home));
+    println!(
+        "recheck: {} new · {} removed · {} moved · {} copied · {} changed · {} touched · {} unchanged · {} deferred · {} kept (cloud)",
+        formats::number(report.added),
+        formats::number(report.removed),
+        formats::number(report.moved),
+        formats::number(report.copied),
+        formats::number(report.modified),
+        formats::number(report.touched),
+        formats::number(report.unchanged),
+        formats::number(report.deferred),
+        formats::number(report.kept_dataless),
+    );
+    if !missing.is_empty() {
+        let spelled: Vec<String> = missing.iter().map(|m| formats::tilde(m, &home)).collect();
+        println!(
+            "missing folders (their files are kept): {}",
+            spelled.join(", ")
+        );
+    }
+    if dry_run {
+        println!("dry run: nothing was changed");
+    }
+    if summary.queued.is_empty() {
+        println!("queued: nothing (nothing needs reading again)");
+    } else {
+        println!(
+            "queued: {} to read (`digup index` or the app indexes them; recheck never starts the model)",
+            formats::number(summary.queued.len() as i64)
+        );
+        for path in &queued_paths {
+            println!("  {}", formats::tilde(path, &home));
+        }
+        let more = summary.queued.len() as i64 - queued_paths.len() as i64;
+        if more > 0 {
+            println!("  … and {} more (--list N)", formats::number(more));
+        }
+    }
+    Ok(())
+}
+
+/// The lock is held: the running indexer rechecks (its own folders) when it takes this request.
+fn post(args: &Arguments, store: &IndexStore, code: bool, named: &[PathBuf]) -> Result<(), String> {
+    let id = post_request(store, "recheck", code.then_some("code")).map_err(|e| e.to_string())?;
+    let answer = if args.flag("--wait") {
+        Some(wait_for(store, id)?)
+    } else {
+        None
+    };
+    if args.flag("--json") {
+        let mut row = Map::new();
+        row.insert("ran".into(), json!("queued"));
+        row.insert("status".into(), json!(QUEUED_FOR_INDEXER));
+        row.insert("request".into(), json!(id));
+        row.insert("code".into(), json!(code));
+        if let Some((state, result)) = answer {
+            row.insert("state".into(), json!(state));
+            row.insert(
+                "result".into(),
+                result
+                    .as_deref()
+                    .and_then(|r| serde_json::from_str(r).ok())
+                    .unwrap_or(Value::Null),
+            );
+        }
+        println!("{}", json_text(args, &Value::Object(row)));
+        return Ok(());
+    }
+    println!("recheck: {QUEUED_FOR_INDEXER} (request #{id})");
+    if !named.is_empty() {
+        println!("  (the running indexer rechecks the folders it was started with)");
+    }
+    match answer {
+        None => println!("  digup recheck --wait waits for its answer"),
+        Some((state, result)) => println!(
+            "  {state}: {}",
+            result.unwrap_or_else(|| "no result".to_string())
+        ),
+    }
+    Ok(())
+}
+
+/// Posts a request row (the protocol in the module doc); returns its id.
+pub(crate) fn post_request(
+    store: &IndexStore,
+    op: &str,
+    arg: Option<&str>,
+) -> digup_core::db::Result<i64> {
+    store.db.run(
+        "INSERT INTO requests(op, arg, state, created) VALUES(?, ?, 'new', ?)",
+        vec![
+            Sql::Text(op.to_string()),
+            Sql::opt_text(arg),
+            Sql::Double(digup_core::queue::now()),
+        ],
+    )?;
+    Ok(store.db.last_insert_rowid())
+}
+
+/// Polls request `id` until the indexer finishes it (`done`/`failed`): its state and result.
+fn wait_for(store: &IndexStore, id: i64) -> Result<(String, Option<String>), String> {
+    let started = Instant::now();
+    loop {
+        let mut found = None;
+        store
+            .db
+            .query(
+                "SELECT state, result FROM requests WHERE id = ?",
+                vec![Sql::Int(id)],
+                |row| {
+                    found = Some((row.text(0).unwrap_or_default(), row.text(1)));
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        match found {
+            None => return Err(format!("request #{id} is gone")),
+            Some((state, result)) if state != "new" && state != "running" => {
+                return Ok((state, result))
+            }
+            Some(_) => {}
+        }
+        if started.elapsed() >= WAIT_LIMIT {
+            return Err(format!(
+                "the running indexer hasn't answered request #{id} in {} (it stays queued)",
+                formats::duration(WAIT_LIMIT.as_secs_f64())
+            ));
+        }
+        std::thread::sleep(WAIT_POLL);
+    }
+}
+
+/// After a walk run here (`recheck`, `digup index`): an index with no folders of this kind yet
+/// takes `folders` as its roots (so a bare `digup recheck` and `status` know them), and every
+/// root walked gets this walk's report.
+pub(crate) fn adopt_roots(
+    store: &IndexStore,
+    folders: &[PathBuf],
+    code: bool,
+    report: &str,
+) -> digup_core::db::Result<()> {
+    let spelled: Vec<String> = folders
+        .iter()
+        .map(|f| f.to_string_lossy().into_owned())
+        .collect();
+    let roots = store.roots()?;
+    if !roots.iter().any(|root| root.code == code) {
+        store.set_roots(&spelled, code)?;
+    }
+    let roots = store.roots()?;
+    for folder in &spelled {
+        let standard = digup_core::paths::standardize(&digup_core::paths::to_slashes(folder));
+        if roots
+            .iter()
+            .any(|root| root.code == code && root.path == standard)
+        {
+            store.record_walk(folder, report)?;
+        }
+    }
+    Ok(())
+}
+
+/// The paths of up to `limit` of `ids`, in `ids`' order.
+fn paths_of(store: &IndexStore, ids: &[i64], limit: i64) -> digup_core::db::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for id in ids.iter().take(limit as usize) {
+        store.db.query(
+            "SELECT path FROM files WHERE id = ?",
+            vec![Sql::Int(*id)],
+            |row| {
+                out.push(row.text(0).unwrap_or_default());
+                Ok(())
+            },
+        )?;
+    }
+    Ok(out)
+}

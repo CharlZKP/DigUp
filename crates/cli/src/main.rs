@@ -22,6 +22,8 @@ use unicode_segmentation::UnicodeSegmentation;
 const USAGE: &str = include_str!("usage.txt");
 
 mod mcp;
+mod queue;
+mod recheck;
 
 /// `Arguments` (main.swift:59-95): known valued flags take exactly one value, repeated
 /// ones collect a list, `--*` are bare flags, everything else is positional.
@@ -33,7 +35,7 @@ struct Arguments {
 }
 
 /// `Arguments.valued`: flags that need a value.
-const VALUED: [&str; 17] = [
+const VALUED: [&str; 19] = [
     "--index",
     "--limit",
     "--kind",
@@ -51,6 +53,8 @@ const VALUED: [&str; 17] = [
     "--time-limit",
     "--tries",
     "--when-quiet",
+    "--list",
+    "--state",
 ];
 
 /// `Arguments.repeated`: flags that collect a list.
@@ -136,6 +140,20 @@ fn main() {
         }
         Some("index") => {
             if let Err(e) = index(&args) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("recheck") => {
+            // DigUp-RS extension (plan R12): rescan and reconcile, never the model.
+            if let Err(e) = recheck::recheck(&args) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("queue") => {
+            // DigUp-RS extension (plan R12): list, pause, resume, cancel, retry.
+            if let Err(e) = queue::queue(&args) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -818,6 +836,10 @@ fn index(args: &Arguments) -> Result<(), String> {
     let index_folder = args.index_folder();
     let log = index_folder.join(digup_core::paths::WORKER_LOG);
     let store = IndexStore::open(&index_folder, args.store_file()).map_err(|e| e.to_string())?;
+    // One writer per index (plan R7/R12): the app's helper or another `digup index` holding it
+    // means this run would race it.
+    let _writer = digup_core::writer_lock::WriterLock::try_acquire(&index_folder)
+        .map_err(|e| e.to_string())?;
     if args.flag("--reindex") {
         store.reset_all().map_err(|e| e.to_string())?;
     }
@@ -837,6 +859,13 @@ fn index(args: &Arguments) -> Result<(), String> {
     let sync = indexer
         .sync(&folders, &mut |_| {})
         .map_err(|e| e.to_string())?;
+    recheck::adopt_roots(
+        &indexer.store,
+        &folders,
+        args.flag("--code"),
+        &sync.report.to_json(),
+    )
+    .map_err(|e| e.to_string())?;
     let home = std::env::var("HOME").unwrap_or_default();
     println!(
         "index: {}",
@@ -985,6 +1014,7 @@ fn status(args: &Arguments) -> Result<(), String> {
                 println!();
             }
             print_store_status(store, &home).map_err(|e| e.to_string())?;
+            queue::print_status_lines(store, &home)?;
         }
         return Ok(());
     }
@@ -998,6 +1028,7 @@ fn status(args: &Arguments) -> Result<(), String> {
         return Ok(());
     }
     print_store_status(&store, &home).map_err(|e| e.to_string())?;
+    queue::print_status_lines(&store, &home)?;
     Ok(())
 }
 
@@ -1046,6 +1077,8 @@ fn status_fields(store: &digup_core::IndexStore, home: &str) -> Result<serde_jso
     if let Some(fingerprint) = store.meta("fingerprint").map_err(|e| e.to_string())? {
         row.insert("fingerprint".into(), Value::String(fingerprint));
     }
+    // DigUp-RS additive keys (plan R12): paused, running, queue, roots, copies.
+    queue::status_keys(store, &mut row)?;
     let _ = home;
     Ok(Value::Object(row))
 }
