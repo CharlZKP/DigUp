@@ -502,3 +502,17 @@ fn file_info_identity_survives_a_rename_and_differs_for_a_copy() {
     assert_ne!(copied.inode, renamed.inode, "a copy is another file");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A Windows cloud placeholder (OneDrive "online-only", any cloud-files provider) is never
+/// read: reading it would download it. Recall-on-data-access, recall-on-open and offline
+/// mark one; archive and normal don't.
+#[test]
+fn dataless_attributes_mark_windows_cloud_placeholders() {
+    assert!(crawler::is_dataless_attributes(0x0040_0000)); // RECALL_ON_DATA_ACCESS
+    assert!(crawler::is_dataless_attributes(0x0004_0000)); // RECALL_ON_OPEN
+    assert!(crawler::is_dataless_attributes(0x1000)); // OFFLINE
+    assert!(crawler::is_dataless_attributes(0x0040_0020)); // archive + recall
+    assert!(!crawler::is_dataless_attributes(0x20)); // ARCHIVE
+    assert!(!crawler::is_dataless_attributes(0x80)); // NORMAL
+    assert!(!crawler::is_dataless_attributes(0));
+}

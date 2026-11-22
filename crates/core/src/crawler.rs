@@ -25,6 +25,9 @@ pub struct CrawlReport {
     pub datasets: HashMap<String, i64>,
     /// root → (reason → files), the same counts as `skipped` split by folder
     pub left_out: HashMap<String, HashMap<String, i64>>,
+    /// (path, size, mtime) of each file left out as "in the cloud, not downloaded": a known
+    /// file that went online-only is still there, so a sync keeps its row.
+    pub dataless: Vec<(String, i64, f64)>,
 }
 
 impl CrawlReport {
@@ -48,8 +51,9 @@ pub struct CrawlProgress {
 }
 
 /// `FileSystem.info`: the file's own facts, without following a link. `dataless` (an offline
-/// cloud placeholder) is the Apple rule: macOS reads it from `st_flags`; on Linux there are no
-/// dataless placeholders, so it is always `false`. `device`/`inode` are the identity a move is
+/// cloud placeholder) is the Apple rule: macOS reads it from `st_flags`, Windows from the file
+/// attributes (`is_dataless_attributes`); on Linux there are no dataless placeholders, so it
+/// is always `false`. `device`/`inode` are the identity a move is
 /// matched by: `st_dev`/`st_ino`, on Windows the volume serial and file index; `(0, 0)` means
 /// unknown.
 pub struct FileInfo {
@@ -98,15 +102,23 @@ pub fn file_info(path: &str) -> Option<FileInfo> {
     #[cfg(windows)]
     {
         // lstat's counterpart: the link itself, not its target.
+        // The attributes come with the metadata, so a placeholder is known before any open
+        // and is never opened here at all.
+        use std::os::windows::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path).ok()?;
-        let (device, inode) = windows_identity(path);
+        let dataless = is_dataless_attributes(meta.file_attributes());
+        let (device, inode) = if dataless {
+            (0, 0)
+        } else {
+            windows_identity(path)
+        };
         Some(FileInfo {
             is_regular: meta.is_file(),
             size: meta.len() as i64,
             mtime: portable_mtime(&meta),
             inode,
             device,
-            dataless: false,
+            dataless,
         })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -123,6 +135,22 @@ pub fn file_info(path: &str) -> Option<FileInfo> {
             dataless: false,
         })
     }
+}
+
+/// Windows' dataless rule (the counterpart of macOS's `UF_DATAVAULT`): a cloud-files
+/// placeholder whose contents are not on disk. `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`
+/// (0x400000, OneDrive "online-only"), `FILE_ATTRIBUTE_RECALL_ON_OPEN` (0x40000) and
+/// `FILE_ATTRIBUTE_OFFLINE` (0x1000): reading one would download it, so the crawl leaves it out
+/// ("in the cloud, not downloaded"). Pure, so it is tested on every OS.
+pub fn is_dataless_attributes(attrs: u32) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    attrs
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -482,6 +510,7 @@ pub fn crawl(
                     }
                     if info.dataless {
                         report.left_out("in the cloud, not downloaded", &root);
+                        report.dataless.push((path.clone(), info.size, info.mtime));
                         continue;
                     }
                     if options.code {
