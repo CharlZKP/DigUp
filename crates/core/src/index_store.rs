@@ -59,6 +59,7 @@ impl IndexStore {
             scope_sql: RefCell::new(String::new()),
         };
         store.migrate()?;
+        crate::ext::ensure(&store.db)?;
         Ok(store)
     }
 
