@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use digup_core::crawler::{file_info, CrawlReport};
 use digup_core::index_store::{IndexStore, MAIN_FILE};
 use digup_core::options::IndexOptions;
 use digup_runtime::indexer::{Indexer, SyncSummary};
@@ -96,6 +97,18 @@ impl Fixture {
 
     /// One sync + run over the root, like `digup index`; the sync's summary.
     fn pass(&self) -> SyncSummary {
+        let mut indexer = self.indexer();
+        let summary = indexer
+            .sync(std::slice::from_ref(&self.root), &mut |_| {})
+            .expect("sync");
+        indexer
+            .run(None, None, &|| false, &mut |_| {})
+            .expect("run");
+        indexer.finish();
+        summary
+    }
+
+    fn indexer(&self) -> Indexer {
         let store = IndexStore::open(&self.index, MAIN_FILE).expect("open the main store");
         let counters = self.counters.clone();
         let make = move || -> digup_runtime::Result<Box<dyn Embedder>> {
@@ -112,16 +125,27 @@ impl Fixture {
                 counters: counters.clone(),
             }))
         };
-        let mut indexer =
-            Indexer::new(store, IndexOptions::default(), Box::new(make)).expect("the indexer");
-        let summary = indexer
-            .sync(std::slice::from_ref(&self.root), &mut |_| {})
-            .expect("sync");
-        indexer
-            .run(None, None, &|| false, &mut |_| {})
-            .expect("run");
-        indexer.finish();
-        summary
+        Indexer::new(store, IndexOptions::default(), Box::new(make)).expect("the indexer")
+    }
+
+    /// A crawl of the root that finds the files at `rels` as online-only placeholders (what a
+    /// OneDrive "Free up space" leaves) and every other file as it is on disk.
+    fn crawl_with_placeholders(&self, rels: &[&str]) -> CrawlReport {
+        let mut crawl = digup_core::crawler::crawl(
+            std::slice::from_ref(&self.root),
+            &IndexOptions::default(),
+            &mut |_| {},
+        );
+        let cloud: Vec<String> = rels
+            .iter()
+            .map(|rel| self.root.join(rel).to_string_lossy().to_string())
+            .collect();
+        crawl.candidates.retain(|c| !cloud.contains(&c.path));
+        for path in cloud {
+            let info = file_info(&path).expect("the placeholder's stat");
+            crawl.dataless.push((path, info.size, info.mtime));
+        }
+        crawl
     }
 
     fn calls(&self) -> usize {
@@ -453,4 +477,39 @@ fn a_fresh_index_counts_only_adds() {
     );
     assert_eq!(s.queued.len(), 2);
     assert_eq!(s.report.hashed, 0);
+}
+
+/// H1: a queued file that became an online-only placeholder before it was read is held, not
+/// read (opening it would make OneDrive download it), and goes back to the queue once it is
+/// downloaded again.
+#[test]
+fn a_queued_file_that_went_online_only_is_held_until_it_is_back() {
+    let fx = Fixture::new();
+    fx.write("cloud/report.txt", BODY);
+    let indexer = fx.indexer();
+    let root = std::slice::from_ref(&fx.root);
+    let s = indexer.sync(root, &mut |_| {}).expect("sync");
+    assert_eq!(s.queued.len(), 1);
+    assert_eq!(indexer.store.pending_count().unwrap(), 1);
+
+    let s = indexer
+        .apply_crawl(root, fx.crawl_with_placeholders(&["cloud/report.txt"]))
+        .expect("sync over the placeholder");
+    assert_eq!((s.kept_dataless, s.removed), (1, 0));
+    assert_eq!(
+        indexer.store.pending_count().unwrap(),
+        0,
+        "a placeholder is not left in the queue for the helper to open"
+    );
+    assert_eq!(fx.states().get("pending"), Some(&1), "its state is kept");
+
+    let s = indexer
+        .sync(root, &mut |_| {})
+        .expect("sync after the download");
+    assert_eq!(s.unchanged, 1);
+    assert_eq!(
+        indexer.store.pending_count().unwrap(),
+        1,
+        "downloaded again: queued again"
+    );
 }

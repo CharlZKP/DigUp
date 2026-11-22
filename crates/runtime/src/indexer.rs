@@ -314,6 +314,17 @@ impl Indexer {
         progress: &mut dyn FnMut(&CrawlProgress),
     ) -> digup_core::db::Result<SyncSummary> {
         let crawl = digup_core::crawler::crawl(roots, &self.options, progress);
+        self.apply_crawl(roots, crawl)
+    }
+
+    /// The reconcile-and-apply half of [`sync`](Self::sync), for a crawl of `roots` made
+    /// already. Public so a test can hand it what Linux can't make: a crawl that found online-only
+    /// placeholders (`CrawlReport::dataless`).
+    pub fn apply_crawl(
+        &self,
+        roots: &[PathBuf],
+        crawl: CrawlReport,
+    ) -> digup_core::db::Result<SyncSummary> {
         let root_paths: Vec<String> = roots
             .iter()
             .map(|root| paths::standardize(&root.to_string_lossy()))
@@ -342,12 +353,37 @@ impl Indexer {
             return Err(error);
         }
         let mut summary = SyncSummary::default();
+        // Files held as placeholders (few): a row the crawl found readable again is let go.
+        let mut dataless_held: HashSet<i64> = HashSet::new();
+        self.store.db.query(
+            "SELECT file FROM queue_holds WHERE why = 'dataless'",
+            [],
+            |row| {
+                dataless_held.insert(row.int(0));
+                Ok(())
+            },
+        )?;
         self.store.db.transaction(|| {
             for link in &plan.links {
                 self.store
                     .link_content(link.id, &content_key(link.size, link.mtime, &link.hash))?;
             }
             for action in &plan.actions {
+                let readable = match action {
+                    Action::Unchanged { id }
+                    | Action::Touched { id, .. }
+                    | Action::Changed { id, .. }
+                    | Action::Moved { id, .. }
+                    | Action::MovedByHash { id, .. }
+                    | Action::Deferred { id: Some(id), .. } => Some(*id),
+                    _ => None,
+                };
+                if let Some(id) = readable.filter(|id| dataless_held.contains(id)) {
+                    self.store.db.run(
+                        "DELETE FROM queue_holds WHERE file = ? AND why = 'dataless'",
+                        vec![Sql::Int(id)],
+                    )?;
+                }
                 match action {
                     Action::Unchanged { .. } => summary.unchanged += 1,
                     Action::Touched { id, at, hash } => {
@@ -400,7 +436,11 @@ impl Indexer {
                         summary.added += 1;
                     }
                     Action::Deferred { .. } => summary.deferred += 1,
-                    Action::KeptDataless { .. } => summary.kept_dataless += 1,
+                    Action::KeptDataless { id } => {
+                        // Still queued: held, so the helper doesn't open (download) it.
+                        hold_dataless(&self.store, *id)?;
+                        summary.kept_dataless += 1;
+                    }
                     Action::Removed { id } => {
                         self.store.delete(*id)?;
                         summary.removed += 1;
@@ -880,6 +920,22 @@ impl Indexer {
             payload: Payload::Nothing,
             hashes: HashMap::new(),
         };
+        // A queued file that went online-only since its sync is not opened (that downloads
+        // it): a stat says so, and the commit holds it until a sync sees it downloaded.
+        for (slot, file) in prepared.batch.iter().enumerate() {
+            if is_placeholder(&file.path) {
+                prepared.outcomes.insert(
+                    slot,
+                    Outcome {
+                        state: DATALESS.to_string(),
+                        detail: Some(DATALESS_NOTE.to_string()),
+                    },
+                );
+            }
+        }
+        if prepared.outcomes.len() == prepared.batch.len() {
+            return prepared;
+        }
         let url = PathBuf::from(&prepared.batch[0].path);
         start_reading(&prepared.batch[0].path);
         let _guard = ReadingGuard;
@@ -889,6 +945,9 @@ impl Indexer {
                 let screenshot = prepared.batch[0].kind == FileKind::Screenshot;
                 let mut ready: Vec<ReadyImage> = Vec::new();
                 for (slot, file) in prepared.batch.iter().enumerate() {
+                    if prepared.outcomes.contains_key(&slot) {
+                        continue;
+                    }
                     let url = Path::new(&file.path);
                     start_reading(&file.path);
                     match image::prepare(
@@ -1046,7 +1105,7 @@ impl Indexer {
                     mtime: file.mtime,
                     inode: file.inode,
                     device: file.device,
-                    dataless: false,
+                    dataless: is_placeholder(&file.path),
                 };
                 if let Ok(FullHash::Hash(hash)) = content_hash::full(&file.path, &info) {
                     prepared.hashes.insert(slot, hash);
@@ -1061,6 +1120,18 @@ impl Indexer {
     fn commit(&mut self, prepared: &Prepared) -> Result<Vec<(String, Option<String>)>> {
         let batch = &prepared.batch;
         let later = prepared.step.is_some();
+        // Online-only now: held in its state (pending, or partial with its steps so far), not
+        // settled; a sync that sees the file downloaded lifts the hold.
+        let mut held: HashMap<usize, (String, Option<String>)> = HashMap::new();
+        for (slot, outcome) in &prepared.outcomes {
+            if outcome.state == DATALESS {
+                hold_dataless(&self.store, batch[*slot].id).map_err(Error::from)?;
+                held.insert(*slot, (HELD.to_string(), outcome.detail.clone()));
+            }
+        }
+        if held.len() == batch.len() {
+            return Ok((0..batch.len()).map(|slot| held[&slot].clone()).collect());
+        }
         if let (Some(step), Some(outcome)) = (prepared.step.clone(), prepared.outcomes.get(&0)) {
             return Ok(vec![self.stop_reading(
                 &batch[0],
@@ -1070,7 +1141,13 @@ impl Indexer {
         }
         let mut results: Vec<(String, Option<String>)> =
             vec![("failed".to_string(), None); batch.len()];
+        for (slot, result) in held {
+            results[slot] = result;
+        }
         for (slot, outcome) in &prepared.outcomes {
+            if outcome.state == DATALESS {
+                continue;
+            }
             self.store
                 .finish(
                     batch[*slot].id,
@@ -1813,6 +1890,46 @@ fn same_time(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.001
 }
 
+/// The preparation's outcome for a file that is online-only now (never written to `files`).
+const DATALESS: &str = "dataless";
+const DATALESS_NOTE: &str = "online-only, not downloaded: held until it is";
+/// The run's state for such a file: in the queue, held (`queue_holds.why = 'dataless'`).
+const HELD: &str = "held";
+
+/// Holds a queued file that is an online-only placeholder: out of `pending`/`unfinished`, in its
+/// state, until a sync sees it downloaded ([`Indexer::apply_crawl`] lifts it). A cancel's hold
+/// stays a cancel.
+fn hold_dataless(store: &IndexStore, id: i64) -> digup_core::db::Result<()> {
+    store.db.run(
+        "INSERT INTO queue_holds(file, why, at) SELECT id, 'dataless', ? FROM files
+         WHERE id = ? AND state IN ('pending', 'partial') ON CONFLICT(file) DO NOTHING",
+        vec![
+            Sql::Double(
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0),
+            ),
+            Sql::Int(id),
+        ],
+    )
+}
+
+/// Whether `path` is an online-only placeholder now: a stat, never an open (an open of an
+/// iCloud or OneDrive placeholder downloads it).
+fn is_placeholder(path: &str) -> bool {
+    #[cfg(test)]
+    if tests::placeholders()
+        .lock()
+        .expect("the placeholder list")
+        .iter()
+        .any(|p| p == path)
+    {
+        return true;
+    }
+    file_info(path).is_some_and(|info| info.dataless)
+}
+
 fn content_key(size: i64, mtime: f64, hash: &str) -> ContentKey {
     ContentKey {
         size,
@@ -1848,7 +1965,8 @@ impl HashLookup for DiskHashes<'_> {
             mtime,
             inode: 0,
             device: 0,
-            dataless: false,
+            // The crawl left placeholders out, but one can go online-only since.
+            dataless: is_placeholder(path),
         };
         match content_hash::full(path, &info) {
             Ok(FullHash::Hash(hash)) => Hashed::Hash(hash),
@@ -1864,6 +1982,75 @@ mod tests {
     use digup_core::options::IndexOptions;
     use digup_core::{FileKind, FileRecord};
     use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Paths `is_placeholder` reports as online-only (Linux has no placeholders to make).
+    pub(super) fn placeholders() -> &'static Mutex<Vec<String>> {
+        static LIST: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        LIST.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// H1: a file that went online-only after it was queued is never opened by the indexer
+    /// (an open downloads it): its preparation reads nothing, and the run holds it in the queue,
+    /// in its state, rather than settling it as failed or done.
+    #[test]
+    fn a_queued_placeholder_is_held_and_never_read() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).expect("the root");
+        let file = root.join("cloud.txt");
+        std::fs::write(&file, "words that must not be read\n").expect("the file");
+        let path = file.to_string_lossy().to_string();
+
+        let job = Job {
+            files: vec![record(&path, FileKind::Doc)],
+            step: None,
+        };
+        placeholders().lock().unwrap().push(path.clone());
+        let prepared = super::Indexer::prepare_static(
+            &job,
+            &IndexOptions::default(),
+            &dir.path().join("batch-0"),
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(prepared.payload, Payload::Nothing),
+            "a placeholder is not read"
+        );
+        assert!(prepared.hashes.is_empty(), "nor hashed");
+        placeholders().lock().unwrap().retain(|p| p != &path);
+
+        let store = digup_core::IndexStore::open(&dir.path().join("index"), digup_core::MAIN_FILE)
+            .expect("an index");
+        let make = || -> crate::Result<Box<dyn crate::worker::Embedder>> {
+            Err(crate::Error::worker("no model in this test"))
+        };
+        let mut indexer =
+            super::Indexer::new(store, IndexOptions::default(), Box::new(make)).expect("indexer");
+        indexer
+            .sync(std::slice::from_ref(&root), &mut |_| {})
+            .expect("sync");
+        placeholders().lock().unwrap().push(path.clone());
+        let states = indexer
+            .run(None, None, &|| false, &mut |_| {})
+            .expect("a held file needs no model");
+        placeholders().lock().unwrap().retain(|p| p != &path);
+        assert_eq!(states.get("held"), Some(&1), "{states:?}");
+        assert_eq!(indexer.store.pending_count().unwrap(), 0);
+        let mut state = String::new();
+        indexer
+            .store
+            .db
+            .query("SELECT state FROM files", [], |row| {
+                state = row.text(0).unwrap_or_default();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            state, "pending",
+            "kept in its state for when it is downloaded"
+        );
+    }
 
     fn record(path: &str, kind: FileKind) -> FileRecord {
         FileRecord {
