@@ -8,11 +8,13 @@
 
 pub mod code;
 pub mod code_lookup;
+pub mod content_hash;
 pub mod costs;
 pub mod crawler;
 pub mod db;
 pub mod doc;
 pub mod estimator;
+pub mod ext;
 pub mod extract;
 /// `pub` on purpose: `digup-services` filters code-search hits through it
 /// (`search_service.rs`'s `use digup_core::folder_selection`).
@@ -24,6 +26,8 @@ pub mod model;
 pub mod office;
 pub mod options;
 pub mod paths;
+pub mod queue;
+pub mod reconcile;
 pub mod rtf;
 pub mod rules;
 pub mod schema;
@@ -32,6 +36,7 @@ pub mod search_text;
 pub mod searcher;
 pub mod uuid;
 pub mod vectors;
+pub mod writer_lock;
 pub mod xmlscan;
 /// `pub` on purpose: the core integration test `crates/core/tests/doc.rs` opens a zip through
 /// it (an integration test is a separate crate, so `pub(crate)` would not reach it).

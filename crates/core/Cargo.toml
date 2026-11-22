@@ -22,6 +22,12 @@ libc = { workspace = true }
 walkdir = { workspace = true }
 flate2 = { workspace = true }
 regex = { workspace = true }
+# content_hash.rs: the SHA-256 of a file's bytes (the copy/move identity, plan R5).
+sha2 = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# ext.rs / crawler.rs: GetFileInformationByHandle for the NTFS volume serial + file index.
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

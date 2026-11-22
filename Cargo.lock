@@ -273,12 +273,14 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "unicode-general-category",
  "unicode-normalization",
  "unicode-segmentation",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
