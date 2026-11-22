@@ -88,8 +88,11 @@ struct State {
     directory: PathBuf,
     store: &'static IndexStore,
     searcher: Searcher<'static>,
+    /// What `searcher`'s vectors were loaded from (`fresh_search`); None: not known (reload).
+    loaded: Option<Loaded>,
     code_store: Option<&'static IndexStore>,
     code_searcher: Option<Searcher<'static>>,
+    code_loaded: Option<Loaded>,
     roots: Vec<String>,
     skipped: Vec<String>,
     types: HashSet<String>,
@@ -308,6 +311,7 @@ fn open_code(state: &mut State) -> Result<(), String> {
     let store = IndexStore::open(&state.directory, CODE_FILE).map_err(|e| e.to_string())?;
     let store: &'static IndexStore = Box::leak(Box::new(store));
     state.code_searcher = Some(Searcher::new(store, false).map_err(|e| e.to_string())?);
+    state.code_loaded = None;
     state.code_store = Some(store);
     Ok(())
 }
@@ -510,33 +514,43 @@ fn handle(state: &mut State, op: &str, request: &Map<String, Value>) -> Result<V
                     return Ok(serde_json::json!({"hits": [], "strong": 0, "meaning": false}));
                 };
                 let (roots, skipped) = (state.code_roots.clone(), state.code_skipped.clone());
-                code_searcher
-                    .search(text, vector.as_deref(), &opts)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .filter(|hit| {
-                        folder_selection::is_searched(&hit.path, &roots, &skipped)
-                            && Path::new(&hit.path).exists()
-                    })
-                    .collect()
+                let code_store = state.code_store.ok_or("no code index")?;
+                fresh_search(
+                    code_store,
+                    code_searcher,
+                    &mut state.code_loaded,
+                    text,
+                    vector.as_deref(),
+                    &opts,
+                )?
+                .into_iter()
+                .filter(|hit| {
+                    folder_selection::is_searched(&hit.path, &roots, &skipped)
+                        && Path::new(&hit.path).exists()
+                })
+                .collect()
             } else {
                 let (roots, skipped, types) = (
                     state.roots.clone(),
                     state.skipped.clone(),
                     state.types.clone(),
                 );
-                state
-                    .searcher
-                    .search(text, vector.as_deref(), &opts)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .filter(|hit| {
-                        folder_selection::is_searched(&hit.path, &roots, &skipped)
-                            && !types
-                                .contains(&digup_core::code::extension_of(&hit.path).to_lowercase())
-                            && Path::new(&hit.path).exists()
-                    })
-                    .collect()
+                fresh_search(
+                    state.store,
+                    &mut state.searcher,
+                    &mut state.loaded,
+                    text,
+                    vector.as_deref(),
+                    &opts,
+                )?
+                .into_iter()
+                .filter(|hit| {
+                    folder_selection::is_searched(&hit.path, &roots, &skipped)
+                        && !types
+                            .contains(&digup_core::code::extension_of(&hit.path).to_lowercase())
+                        && Path::new(&hit.path).exists()
+                })
+                .collect()
             };
             let scores: Vec<f64> = hits.iter().map(|hit| hit.score).collect();
             let mut reply = Map::new();
@@ -606,6 +620,11 @@ fn handle(state: &mut State, op: &str, request: &Map<String, Value>) -> Result<V
         }
         "reload" => {
             let had_vectors = state.searcher.vectors_loaded;
+            state.loaded = None;
+            state.code_loaded = None;
+            if had_vectors {
+                state.loaded = Some(Loaded::take(state.store)?);
+            }
             state.searcher = Searcher::new(state.store, had_vectors).map_err(|e| e.to_string())?;
             match state.code_store {
                 Some(code_store) => {
@@ -614,6 +633,9 @@ fn handle(state: &mut State, op: &str, request: &Map<String, Value>) -> Result<V
                         .as_ref()
                         .map(|s| s.vectors_loaded)
                         .unwrap_or(false);
+                    if had {
+                        state.code_loaded = Some(Loaded::take(code_store)?);
+                    }
                     state.code_searcher =
                         Some(Searcher::new(code_store, had).map_err(|e| e.to_string())?);
                 }
@@ -683,6 +705,7 @@ fn handle(state: &mut State, op: &str, request: &Map<String, Value>) -> Result<V
             }
             if state.code_roots.is_empty() {
                 state.code_searcher = None;
+                state.code_loaded = None;
                 state.code_store = None;
             } else if state.code_searcher.is_none() {
                 open_code(state)?;
@@ -693,6 +716,7 @@ fn handle(state: &mut State, op: &str, request: &Map<String, Value>) -> Result<V
             state.last_query = Instant::now();
             running_encoder(state);
             if !state.searcher.vectors_loaded {
+                state.loaded = Some(Loaded::take(state.store)?);
                 state.searcher.reload().map_err(|e| e.to_string())?;
             }
             Ok(serde_json::json!({
@@ -762,9 +786,11 @@ fn idle_watch(shared: Arc<Shared>, idle_seconds: f64) {
         if (state.encoder.is_some() || state.searcher.vectors_loaded) && idle > idle_seconds {
             stop_encoder(&mut state);
             state.searcher.release_vectors();
+            state.loaded = None;
             if let Some(code_searcher) = state.code_searcher.as_mut() {
                 code_searcher.release_vectors();
             }
+            state.code_loaded = None;
             write_out(
                 serde_json::json!({"event": "encoder", "state": "stopped", "reason": "idle"}),
             );
@@ -792,8 +818,10 @@ fn run(config: SearchConfig) -> Result<i32, String> {
         directory: config.index.clone(),
         store,
         searcher,
+        loaded: None,
         code_store: None,
         code_searcher: None,
+        code_loaded: None,
         roots: config.roots.clone(),
         skipped: config.skipped.clone(),
         types: config.types.clone(),
@@ -939,11 +967,212 @@ impl Slots {
     }
 }
 
+/// What the searcher's loaded vectors were made from (M6): each file's `indexed_at` and path
+/// when they were loaded, folded into one number. `files.id` and `segments.id` are reused (no
+/// AUTOINCREMENT): delete the newest file and index another, and the new one gets its id and
+/// its segment ids, so a loaded vector still passes the searcher's "this segment is this
+/// file's" check while it holds the deleted file's content. A hit whose file has another
+/// fingerprint now than at load was indexed again, or is another file: the vectors are reloaded
+/// and the search runs again.
+struct Loaded(HashMap<i64, u64>);
+
+fn fingerprint(indexed_at: Option<f64>, path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    indexed_at.map(f64::to_bits).hash(&mut hasher);
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Loaded {
+    /// Taken just before vectors are loaded, so a file indexed in between only costs a reload.
+    fn take(store: &IndexStore) -> Result<Self, String> {
+        let mut files = HashMap::new();
+        store
+            .db
+            .query("SELECT id, indexed_at, path FROM files", [], |row| {
+                let indexed_at = (!row.is_null(1)).then(|| row.double(1));
+                files.insert(
+                    row.int(0),
+                    fingerprint(indexed_at, &row.text(2).unwrap_or_default()),
+                );
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self(files))
+    }
+
+    /// Whether a hit names a file that changed since the load (a file new since then has no
+    /// loaded vectors, so its hits are its keyword matches: not stale).
+    fn stale(&self, store: &IndexStore, hits: &[SearchHit]) -> Result<bool, String> {
+        for hit in hits {
+            let mut now: Option<(i64, u64)> = None;
+            store
+                .db
+                .query(
+                    "SELECT f.id, f.indexed_at, f.path FROM segments s JOIN files f ON f.id = s.file
+                     WHERE s.id = ?",
+                    [digup_core::Sql::Int(hit.segment_id)],
+                    |row| {
+                        let indexed_at = (!row.is_null(1)).then(|| row.double(1));
+                        now = Some((
+                            row.int(0),
+                            fingerprint(indexed_at, &row.text(2).unwrap_or_default()),
+                        ));
+                        Ok(())
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some((file, now)) = now {
+                if self.0.get(&file).is_some_and(|then| *then != now) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// `searcher.search`, with its loaded vectors checked against the index (M6, see [`Loaded`]):
+/// `loaded` is what they were loaded from, kept in step with every load this makes.
+fn fresh_search(
+    store: &IndexStore,
+    searcher: &mut Searcher<'_>,
+    loaded: &mut Option<Loaded>,
+    text: &str,
+    vector: Option<&[f32]>,
+    opts: &SearchOptions<'_>,
+) -> Result<Vec<SearchHit>, String> {
+    if vector.is_some() || searcher.vectors_loaded {
+        if !searcher.vectors_loaded {
+            // The search loads them (`Searcher::search`); what from is taken first.
+            *loaded = None;
+        }
+        if loaded.is_none() {
+            *loaded = Some(Loaded::take(store)?);
+        }
+    }
+    let hits = searcher
+        .search(text, vector, opts)
+        .map_err(|e| e.to_string())?;
+    let stale = match loaded.as_ref() {
+        Some(then) if vector.is_some() && searcher.vectors_loaded => then.stale(store, &hits)?,
+        _ => false,
+    };
+    if !stale {
+        return Ok(hits);
+    }
+    *loaded = Some(Loaded::take(store)?);
+    searcher.reload().map_err(|e| e.to_string())?;
+    searcher
+        .search(text, vector, opts)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{run, IndexStore, SearchConfig};
     use std::collections::HashSet;
     use std::path::PathBuf;
+
+    const DIMENSION: usize = 768;
+
+    fn axis(axis: usize) -> Vec<f32> {
+        let mut vector = vec![0.0f32; DIMENSION];
+        vector[axis] = 1.0;
+        vector
+    }
+
+    /// A done file with its name row and one image segment holding `vector`.
+    fn indexed(store: &IndexStore, path: &str, vector: usize) -> i64 {
+        use digup_core::{Candidate, FileKind, Modality, SegmentKind};
+        let id = store
+            .insert(&Candidate {
+                path: path.to_string(),
+                kind: FileKind::Image,
+                size: 100,
+                mtime: 1.0,
+                inode: 0,
+                device: 0,
+            })
+            .expect("a file row");
+        store
+            .add_segment(
+                id,
+                SegmentKind::Image,
+                Modality::Image,
+                None,
+                None,
+                Some("photo"),
+                None,
+                Some(&axis(vector)),
+            )
+            .expect("a segment");
+        store
+            .finish(id, "done", None, std::collections::HashMap::new())
+            .expect("done");
+        id
+    }
+
+    /// M6: the newest file is deleted and another indexed in its place: it takes the deleted
+    /// file's id and segment ids. The vectors loaded before must not make it a hit for the
+    /// deleted file's content.
+    #[test]
+    fn loaded_vectors_never_attach_to_a_file_that_reused_their_ids() {
+        use digup_core::searcher::{SearchOptions, Searcher};
+        let dir = std::env::temp_dir().join(format!("digup-m6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = IndexStore::main(&dir).expect("an index");
+        for n in 0..10 {
+            indexed(&store, &format!("/data/other/{n}.jpg"), 10 + n);
+        }
+        let beach = indexed(&store, "/data/beach.jpg", 3);
+        let mut loaded = None;
+        let mut searcher = Searcher::new(&store, false).expect("a searcher");
+        let opts = SearchOptions::default();
+        let hits = super::fresh_search(
+            &store,
+            &mut searcher,
+            &mut loaded,
+            "",
+            Some(&axis(3)),
+            &opts,
+        )
+        .expect("search");
+        assert_eq!(hits[0].path, "/data/beach.jpg");
+
+        store.delete(beach).expect("the helper deletes it");
+        let invoice = indexed(&store, "/data/invoice.jpg", 4);
+        assert_eq!(invoice, beach, "the id is reused");
+
+        let hits = super::fresh_search(
+            &store,
+            &mut searcher,
+            &mut loaded,
+            "",
+            Some(&axis(3)),
+            &opts,
+        )
+        .expect("search");
+        assert!(
+            hits.iter()
+                .all(|hit| hit.path != "/data/invoice.jpg" || hit.cosine.unwrap_or(0.0) < 0.5),
+            "the invoice was found by the beach's vector: {:?}",
+            hits.iter().map(|h| (&h.path, h.cosine)).collect::<Vec<_>>()
+        );
+        let hits = super::fresh_search(
+            &store,
+            &mut searcher,
+            &mut loaded,
+            "",
+            Some(&axis(4)),
+            &opts,
+        )
+        .expect("search");
+        assert_eq!(hits[0].path, "/data/invoice.jpg", "its own vector finds it");
+        drop(searcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The F-13c probe folder: a `index.sqlite` that cannot open (not a
     /// database) and a `previews` tree holding one rendered file — the
