@@ -61,7 +61,7 @@ fn h(text: &str) -> Hashed {
 }
 
 fn run(candidates: &[Candidate], existing: &[FileRecord], fake: &mut Fake) -> Plan {
-    plan(candidates, existing, &[], &[], fake)
+    plan::<String>(candidates, existing, &[], &[], fake)
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn rule10_unseen_and_unmatched_is_removed() {
 #[test]
 fn rule11_rows_under_a_vanished_root_are_kept() {
     let mut fake = Fake::default();
-    let p = plan(
+    let p = plan::<String>(
         &[],
         &[row(1, "/r/a", 10, 1.0, 1, 5), row(2, "/s/b", 10, 1.0, 1, 6)],
         &[],

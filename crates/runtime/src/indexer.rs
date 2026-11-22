@@ -2151,7 +2151,7 @@ mod tests {
             inode: 0,
             device: 0,
         };
-        let p = plan(&[file], &rows, &[], &[], &mut Nothing);
+        let p = plan::<String>(&[file], &rows, &[], &[], &mut Nothing);
         assert_eq!(p.actions[0], Action::Added { at: 0, hash: None });
         assert_eq!(p.report.moved, 0);
     }

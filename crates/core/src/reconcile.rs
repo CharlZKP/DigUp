@@ -53,6 +53,32 @@ pub trait HashLookup {
     fn live(&mut self, path: &str, size: i64, mtime: f64) -> Hashed;
 }
 
+/// A file the crawl left out as an online-only placeholder: its path, and its stat when the
+/// caller has it (`CrawlReport::dataless` does). Without a stat it is only kept, never taken as
+/// a move.
+pub trait Placeholder {
+    fn path(&self) -> &str;
+    fn stat(&self) -> Option<(i64, f64)>;
+}
+
+impl Placeholder for String {
+    fn path(&self) -> &str {
+        self
+    }
+    fn stat(&self) -> Option<(i64, f64)> {
+        None
+    }
+}
+
+impl Placeholder for (String, i64, f64) {
+    fn path(&self) -> &str {
+        &self.0
+    }
+    fn stat(&self) -> Option<(i64, f64)> {
+        Some((self.1, self.2))
+    }
+}
+
 /// One decision. `at` is the candidate's index in the crawl, `id`/`src` a `files.id`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -241,15 +267,15 @@ impl Planner<'_> {
 /// under the crawled roots). `dataless`: `(path, size, mtime)` of the files the crawl left out as
 /// online-only placeholders (`CrawlReport::dataless`);
 /// `keep_under`: path prefixes (folder bounds) of roots that vanished mid-walk, whose rows stay.
-pub fn plan(
+pub fn plan<D: Placeholder>(
     candidates: &[Candidate],
     existing: &[FileRecord],
-    dataless: &[(String, i64, f64)],
+    dataless: &[D],
     keep_under: &[String],
     hashes: &mut dyn HashLookup,
 ) -> Plan {
     let placeholders = dataless;
-    let dataless: HashSet<&str> = dataless.iter().map(|(path, _, _)| path.as_str()).collect();
+    let dataless: HashSet<&str> = dataless.iter().map(Placeholder::path).collect();
     let seen: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     let mut by_path: HashMap<&str, usize> = HashMap::new();
     let mut by_identity: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
@@ -433,13 +459,17 @@ pub fn plan(
     // vanished row no readable file claimed, with the same file name, size and mtime and no
     // other row fitting as well, is that file re-pathed. Nothing can be read to prove it, so
     // all three must agree and the match must be the only one.
-    for (to, (path, size, mtime)) in placeholders.iter().enumerate() {
-        if by_path.contains_key(path.as_str()) {
+    for (to, placeholder) in placeholders.iter().enumerate() {
+        let path = placeholder.path();
+        let Some((size, mtime)) = placeholder.stat() else {
+            continue;
+        };
+        if by_path.contains_key(path) {
             continue;
         }
         let name = file_name(path);
         let fits: Vec<usize> = by_size
-            .get(size)
+            .get(&size)
             .map(|rows| {
                 rows.iter()
                     .copied()
@@ -447,7 +477,7 @@ pub fn plan(
                         let row = &existing[index];
                         p.status[index] == Status::Unseen
                             && !p.claimed.contains(&index)
-                            && same_time(row.mtime, *mtime)
+                            && same_time(row.mtime, mtime)
                             && file_name(&row.path) == name
                     })
                     .collect()
