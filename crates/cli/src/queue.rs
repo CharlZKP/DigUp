@@ -10,14 +10,13 @@
 //!   held ones released (both by default).
 //!
 //! These are short control writes, made here without the writer lock (§2.5): an indexer re-reads
-//! them between batches. When one is running (its holder hint `.digup.writer.owner` is there) a
+//! them between batches. When the app's helper is running (its heartbeat is fresh) a
 //! `queue` request row is posted too, `arg` naming the change already made, as a nudge for it to
 //! re-read now and report its queue — the change itself is never left to the request.
 
 use std::path::Path;
 
 use digup_core::queue::{self as q, QueueState, Retry};
-use digup_core::writer_lock::OWNER_NAME;
 use digup_core::{IndexStore, Sql};
 use serde_json::{json, Map, Value};
 
@@ -57,6 +56,16 @@ pub(crate) fn queue(args: &Arguments) -> Result<(), String> {
         }
         "resume" => {
             q::resume(&store).map_err(e)?;
+            // The helper pauses when either index says so (review L4): resume both.
+            let other = if args.flag("--code") {
+                digup_core::MAIN_FILE
+            } else {
+                digup_core::CODE_FILE
+            };
+            if index_folder.join(other).exists() {
+                let other = IndexStore::open(&index_folder, other).map_err(e)?;
+                q::resume(&other).map_err(e)?;
+            }
             let nudged = nudge(&index_folder, &store, "resume")?;
             control(
                 args,
@@ -124,9 +133,9 @@ pub(crate) fn queue(args: &Arguments) -> Result<(), String> {
     }
 }
 
-/// Posts the `queue` nudge when an indexer holds the index; its request id.
+/// Posts the `queue` nudge when a helper that answers requests is running; its request id.
 fn nudge(index_folder: &Path, store: &IndexStore, what: &str) -> Result<Option<i64>, String> {
-    if !index_folder.join(OWNER_NAME).exists() {
+    if !helper_answers(index_folder)? {
         return Ok(None);
     }
     super::recheck::post_request(store, "queue", Some(what))
@@ -290,6 +299,19 @@ fn running(store: &IndexStore) -> Result<Option<(q::Heartbeat, f64)>, String> {
         let age = (now - b.at).max(0.0);
         (b, age)
     }))
+}
+
+/// Whether the app's helper (`index-service`, the one indexer that answers `requests`) is
+/// running on this index: its heartbeat is fresh and its process alive. The holder hint
+/// (`.digup.writer.owner`) is not proof: a crashed holder leaves it behind (review L6), and a
+/// `digup index` run holds the lock but answers nothing (review L5).
+pub(crate) fn helper_answers(index_folder: &Path) -> Result<bool, String> {
+    if !index_folder.join(digup_core::MAIN_FILE).exists() {
+        return Ok(false);
+    }
+    let main = IndexStore::open(index_folder, digup_core::MAIN_FILE).map_err(|e| e.to_string())?;
+    Ok(running(&main)?
+        .is_some_and(|(beat, _)| beat.owner == digup_services::index_service::HEARTBEAT_OWNER))
 }
 
 fn running_json(store: &IndexStore) -> Result<Value, String> {

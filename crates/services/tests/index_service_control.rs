@@ -259,3 +259,25 @@ fn the_walk_options_are_stored_beside_the_roots() {
     stored.apply(&mut back);
     assert!(back.include_datasets && back.excluded_extensions.contains("txt"));
 }
+
+/// Review L5: a request left `running` by a helper that died is taken again once; left
+/// `running` again (it killed a second helper), it fails instead of killing every next one.
+#[test]
+fn a_request_that_killed_two_helpers_is_failed_not_retried() {
+    use digup_services::index_service::RETAKEN;
+    let fx = Fixture::new("orphan-twice");
+    let store = fx.store();
+    let id = post(&store, "recheck", None, "running");
+    store
+        .db
+        .run(
+            "UPDATE requests SET result = ? WHERE id = ?",
+            vec![Sql::Text(RETAKEN.to_string()), Sql::Int(id)],
+        )
+        .unwrap();
+    assert_eq!(index_service(fx.config()), 0);
+    let (state, result, done) = request(&store, id);
+    assert_eq!(state, "failed", "{result:?}");
+    assert!(done);
+    assert!(result.unwrap_or_default().contains("stopped twice"));
+}

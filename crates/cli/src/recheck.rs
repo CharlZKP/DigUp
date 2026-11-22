@@ -9,7 +9,9 @@
 //! - free: here, holding the lock for the walk and the write;
 //! - held (the app's `index-service` or a `digup index` run): a `requests` row is posted for that
 //!   indexer (the request protocol below) and the verb says "queued for the running indexer";
-//!   `--wait` polls the row's `result` for up to ten minutes.
+//!   `--wait` polls the row's `result` for up to ten minutes, or until the helper stops. Only the
+//!   app's helper answers requests (its heartbeat is fresh): a lock held without one (a
+//!   `digup index` run) is refused with "try again", never left a row nobody takes.
 //!
 //! The request protocol (the `requests` table, `digup_core::ext`): a row is one of the
 //! index-service's stdin commands split at its first space — `op` the command, `arg` the rest or
@@ -30,6 +32,9 @@ use super::{folder_url, formats, json_text, Arguments};
 
 /// What the verb prints when the running indexer will do the recheck.
 pub(crate) const QUEUED_FOR_INDEXER: &str = "queued for the running indexer";
+
+/// The lock is held by an indexer that takes no requests (review L5).
+const NO_ANSWERING_INDEXER: &str = "another DigUp indexer holds this index and takes no requests (a `digup index` run, or the app's helper starting or stopping); try again when it ends";
 
 /// How long `--wait` waits for the running indexer's answer.
 const WAIT_LIMIT: Duration = Duration::from_secs(600);
@@ -79,6 +84,9 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
             return Err(
                 "another DigUp indexer holds this index; --dry-run needs it free".to_string(),
             )
+        }
+        Err(LockError::Busy { .. }) if !super::queue::helper_answers(&index_folder)? => {
+            return Err(NO_ANSWERING_INDEXER.to_string())
         }
         Err(LockError::Busy { .. }) => return post(args, &store, code, &named),
         Err(e) => return Err(e.to_string()),
@@ -186,7 +194,7 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
 fn post(args: &Arguments, store: &IndexStore, code: bool, named: &[PathBuf]) -> Result<(), String> {
     let id = post_request(store, "recheck", code.then_some("code")).map_err(|e| e.to_string())?;
     let answer = if args.flag("--wait") {
-        Some(wait_for(store, id)?)
+        Some(wait_for(store, id, &args.index_folder())?)
     } else {
         None
     };
@@ -241,7 +249,13 @@ pub(crate) fn post_request(
 }
 
 /// Polls request `id` until the indexer finishes it (`done`/`failed`): its state and result.
-fn wait_for(store: &IndexStore, id: i64) -> Result<(String, Option<String>), String> {
+/// Gives up early when the helper stops running before it takes the request (it stays queued for
+/// the next one).
+fn wait_for(
+    store: &IndexStore,
+    id: i64,
+    index_folder: &std::path::Path,
+) -> Result<(String, Option<String>), String> {
     let started = Instant::now();
     loop {
         let mut found = None;
@@ -262,6 +276,11 @@ fn wait_for(store: &IndexStore, id: i64) -> Result<(String, Option<String>), Str
                 return Ok((state, result))
             }
             Some(_) => {}
+        }
+        if !super::queue::helper_answers(index_folder)? {
+            return Err(format!(
+                "the running indexer stopped before answering request #{id} (it stays queued for the next one)"
+            ));
         }
         if started.elapsed() >= WAIT_LIMIT {
             return Err(format!(

@@ -115,6 +115,30 @@ impl Fixture {
         }
     }
 
+    /// A fresh heartbeat of the app's helper (`index-service`), as a running one writes it.
+    fn helper_heartbeat(&self) {
+        let store = IndexStore::open(&self.index, MAIN_FILE).unwrap();
+        digup_core::queue::heartbeat_write(
+            &store,
+            &digup_core::queue::Heartbeat {
+                owner: "index-service".to_string(),
+                pid: Some(std::process::id() as i64),
+                phase: Some("waiting".to_string()),
+                current: None,
+                done: None,
+                total: None,
+                at: digup_core::queue::now(),
+            },
+        )
+        .unwrap();
+    }
+
+    fn requests(&self) -> i64 {
+        self.db()
+            .query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
+            .unwrap()
+    }
+
     /// The tree rechecked once and indexed.
     fn indexed() -> Self {
         let fixture = Fixture::new();
@@ -205,6 +229,7 @@ fn editing_a_file_is_modified_and_queues_exactly_it() {
 fn with_the_writer_lock_held_recheck_posts_a_request() {
     let fixture = Fixture::indexed();
     let lock = WriterLock::try_acquire(&fixture.index).expect("the test takes the writer lock");
+    fixture.helper_heartbeat();
     std::fs::write(
         fixture.root.join("new.txt"),
         "a file added while the helper runs",
@@ -368,4 +393,53 @@ fn rechecking_a_subfolder_keeps_a_move_into_it() {
     );
     let again = fixture.recheck();
     assert_eq!(again["unchanged"], 5, "{again}");
+}
+
+/// Review L4: the pause is global to the helper (either index's `meta.paused` pauses it), so a
+/// plain `queue resume` clears it on the code index too.
+#[test]
+fn resume_clears_a_pause_made_on_the_code_index() {
+    let fixture = Fixture::indexed();
+    let (exit, out, err) = fixture.digup(&["queue", "pause", "--code"]);
+    assert_eq!(exit, 0, "{out}{err}");
+    let code = IndexStore::open(&fixture.index, digup_core::CODE_FILE).unwrap();
+    assert!(digup_core::queue::is_paused(&code).unwrap());
+    let (exit, out, err) = fixture.digup(&["queue", "resume"]);
+    assert_eq!(exit, 0, "{out}{err}");
+    assert!(
+        !digup_core::queue::is_paused(&code).unwrap(),
+        "the code index is still paused, so the helper is"
+    );
+}
+
+/// Review L5: a lock held by something that answers no requests (a `digup index` run: no
+/// helper heartbeat) gets no request row that nobody will take; recheck says so instead.
+#[test]
+fn a_lock_held_without_a_helper_heartbeat_is_refused_not_queued() {
+    let fixture = Fixture::indexed();
+    let lock = WriterLock::try_acquire(&fixture.index).expect("the test takes the writer lock");
+    let root = fixture.root.to_string_lossy().into_owned();
+    let (exit, out, err) = fixture.digup(&["recheck", &root]);
+    assert_eq!(exit, 1, "{out}{err}");
+    assert!(err.contains("try again"), "{err}");
+    assert_eq!(fixture.requests(), 0, "no request left for nobody");
+    drop(lock);
+}
+
+/// Review L6: a holder hint left by a crashed indexer is not a running one: `queue` posts no
+/// nudge row then.
+#[test]
+fn a_stale_holder_hint_gets_no_nudge() {
+    let fixture = Fixture::indexed();
+    std::fs::write(
+        fixture.index.join(digup_core::writer_lock::OWNER_NAME),
+        "999999999\n",
+    )
+    .unwrap();
+    let report = fixture.json(&["queue", "pause", "--json"]);
+    assert_eq!(report["notified"], Value::Null, "{report}");
+    assert_eq!(fixture.requests(), 0);
+    fixture.helper_heartbeat();
+    let report = fixture.json(&["queue", "resume", "--json"]);
+    assert!(report["notified"].as_i64().is_some(), "{report}");
 }

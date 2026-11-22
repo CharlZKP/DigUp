@@ -319,6 +319,7 @@ fn run(config: IndexServiceConfig) -> Result<i32, String> {
     let result = serve_loop(&shared, config.new_files_limit, config.linger);
     heart.stop();
     let _ = queue::heartbeat_clear(&controls.main.store, HEARTBEAT_OWNER);
+    controls.fail_untaken();
     result
 }
 
@@ -486,6 +487,10 @@ impl Shared {
 
 /// What a second helper says before it exits 0 (plan R11).
 const BUSY_MESSAGE: &str = "another DigUp indexer is running";
+
+/// The `result` of a request taken back from a helper that died while running it (its `result`
+/// is NULL until answered, so the mark is free to use).
+pub const RETAKEN: &str = r#"{"retaken":true}"#;
 
 /// The `progress.owner` of this helper's heartbeat.
 pub const HEARTBEAT_OWNER: &str = "index-service";
@@ -731,15 +736,44 @@ impl Controls {
     }
 
     /// Requests a helper that died left `running` (this one holds the lock, so nobody is
-    /// answering them): taken again.
+    /// answering them): taken again once, marked [`RETAKEN`]. One left `running` a second time
+    /// killed two helpers: it fails, rather than kill every helper after them (review L5).
     fn take_back_orphans(&self) {
         for control in self.all() {
             let _ = control.store.db.run(
-                "UPDATE requests SET state = 'new' WHERE state = 'running'",
-                [],
+                "UPDATE requests SET state = 'failed', result = ?, done = ? WHERE state = 'running' AND result = ?",
+                vec![
+                    Sql::Text(
+                        serde_json::json!({"error": "the indexer stopped twice while doing this; not tried again"})
+                            .to_string(),
+                    ),
+                    Sql::Double(queue::now()),
+                    Sql::Text(RETAKEN.to_string()),
+                ],
+            );
+            let _ = control.store.db.run(
+                "UPDATE requests SET state = 'new', result = ? WHERE state = 'running'",
+                vec![Sql::Text(RETAKEN.to_string())],
             );
         }
         self.refresh(true);
+    }
+
+    /// On the way out (heartbeat cleared, lock still held): requests nobody will take now are
+    /// answered `failed`, not left for a later helper to run when they are no longer wanted.
+    fn fail_untaken(&self) {
+        for control in self.all() {
+            let _ = control.store.db.run(
+                "UPDATE requests SET state = 'failed', result = ?, done = ? WHERE state = 'new'",
+                vec![
+                    Sql::Text(
+                        serde_json::json!({"error": "the indexer stopped before taking this; ask again"})
+                            .to_string(),
+                    ),
+                    Sql::Double(queue::now()),
+                ],
+            );
+        }
     }
 }
 
