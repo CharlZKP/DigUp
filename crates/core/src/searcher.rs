@@ -736,7 +736,74 @@ impl<'a> Searcher<'a> {
     }
 
     /// The whole query pipeline (Searcher.swift:115): meaning + words + fusion + hits.
+    ///
+    /// Every read of one search runs in one read transaction (a snapshot), so the keyword
+    /// scan and the per-hit file and segment lookups see the same index, also while a
+    /// helper writes to it. The vectors are older than that snapshot (loaded once, at
+    /// `new`/`reload`); the per-hit lookups check them against it (goal 1, A1–A3). A caller
+    /// already inside a transaction keeps its own.
     pub fn search(
+        &mut self,
+        text: &str,
+        query_vector: Option<&[f32]>,
+        opts: &SearchOptions<'_>,
+    ) -> Result<Vec<SearchHit>, crate::db::Error> {
+        let snapshot = self.store.db.conn().is_autocommit();
+        if snapshot {
+            self.store.db.execute("BEGIN DEFERRED")?;
+        }
+        let result = self.search_in_snapshot(text, query_vector, opts);
+        if snapshot {
+            // Read-only: COMMIT and ROLLBACK both just end the snapshot.
+            let end = self.store.db.execute("COMMIT");
+            if result.is_ok() {
+                end?;
+            }
+        }
+        result
+    }
+
+    /// The segment `id` if it is still one of `file`'s: `(id, kind, loc, loc_end, excerpt)`.
+    /// Segment ids are reused (`segments.id INTEGER PRIMARY KEY`, no AUTOINCREMENT), so an
+    /// id from the loaded vectors may name another file's segment by now (A3).
+    #[allow(clippy::type_complexity)]
+    fn segment_of(
+        &self,
+        file: i64,
+        id: Option<i64>,
+    ) -> Result<
+        Option<(i64, SegmentKind, Option<f64>, Option<f64>, Option<String>)>,
+        crate::db::Error,
+    > {
+        let mut found = None;
+        let row = |row: &crate::db::RowView<'_, '_>| {
+            found = Some((
+                row.int(0),
+                SegmentKind::parse(&row.text(1).unwrap_or_default()).unwrap_or(SegmentKind::Name),
+                (!row.is_null(2)).then(|| row.double(2)),
+                (!row.is_null(3)).then(|| row.double(3)),
+                row.text(4),
+            ));
+            Ok(())
+        };
+        match id {
+            Some(id) => self.store.db.query(
+                "SELECT id, kind, loc, loc_end, excerpt FROM segments WHERE id = ? AND file = ?",
+                [Sql::Int(id), Sql::Int(file)],
+                row,
+            )?,
+            // The file's name segment: every file row has one (`insert`), and a requeue keeps it.
+            None => self.store.db.query(
+                "SELECT id, kind, loc, loc_end, excerpt FROM segments WHERE file = ? AND kind = 'name' \
+                 ORDER BY id LIMIT 1",
+                [Sql::Int(file)],
+                row,
+            )?,
+        }
+        Ok(found)
+    }
+
+    fn search_in_snapshot(
         &mut self,
         text: &str,
         query_vector: Option<&[f32]>,
@@ -995,9 +1062,13 @@ impl<'a> Searcher<'a> {
         });
 
         let mut hits: Vec<SearchHit> = Vec::new();
-        for (file, score) in scored.into_iter().take(opts.limit) {
+        for (file, score) in scored {
+            // A dropped stale hit (below) does not cost the answer a place.
+            if hits.len() >= opts.limit {
+                break;
+            }
             let rank = hits.len();
-            let semantic = best.get(&file).copied();
+            let mut semantic = best.get(&file).copied();
             let keyword = word_rank.get(&file);
             let use_meaning = semantic
                 .map(|s| s.0 >= opts.z_gate || keyword.is_none())
@@ -1025,6 +1096,7 @@ impl<'a> Searcher<'a> {
                 segment_id = segment;
                 focus = line;
             }
+            let mut found = false;
             let mut path = String::new();
             let mut kind = FileKind::Doc;
             let mut modified = 0.0;
@@ -1034,6 +1106,7 @@ impl<'a> Searcher<'a> {
                 "SELECT path, kind, mtime, size, info FROM files WHERE id = ?",
                 [Sql::Int(file)],
                 |row| {
+                    found = true;
                     path = row.text(0).unwrap_or_default();
                     kind =
                         FileKind::parse(&row.text(1).unwrap_or_default()).unwrap_or(FileKind::Doc);
@@ -1043,6 +1116,11 @@ impl<'a> Searcher<'a> {
                     Ok(())
                 },
             )?;
+            // The file row is gone since the vectors were loaded (deleted by a helper, A1):
+            // there is no file to point at, so no hit — not one with an empty path.
+            if !found {
+                continue;
+            }
             // Swift casts the info JSON to [String: String]; any non-string value fails
             // the cast, and the whole map falls back to empty.
             let mut info: HashMap<String, String> = HashMap::new();
@@ -1063,22 +1141,33 @@ impl<'a> Searcher<'a> {
                     }
                 }
             }
-            let mut segment = SegmentKind::Name;
-            let mut loc: Option<f64> = None;
-            let mut loc_end: Option<f64> = None;
-            let mut stored_excerpt: Option<String> = None;
-            self.store.db.query(
-                "SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?",
-                [Sql::Int(segment_id)],
-                |row| {
-                    segment = SegmentKind::parse(&row.text(0).unwrap_or_default())
-                        .unwrap_or(SegmentKind::Name);
-                    loc = (!row.is_null(1)).then(|| row.double(1));
-                    loc_end = (!row.is_null(2)).then(|| row.double(2));
-                    stored_excerpt = row.text(3);
-                    Ok(())
-                },
-            )?;
+            // The segment must still be this file's. A loaded vector can name a segment that
+            // a requeue deleted (A2) or whose id another file's segment took since (A3); then
+            // the vector is no evidence any more (no z, no cosine), and the hit points at the
+            // keyword match, else the file's name segment, else it is dropped.
+            let pointed = match self.segment_of(file, Some(segment_id))? {
+                Some(found) => Some(found),
+                None => {
+                    if semantic.is_some_and(|s| self.row_segment[s.2] == segment_id) {
+                        semantic = None;
+                    }
+                    let mut fallback = None;
+                    if let Some(k) = keyword.filter(|k| k.1 != segment_id) {
+                        fallback = self.segment_of(file, Some(k.1))?;
+                    }
+                    match fallback {
+                        Some(found) => Some(found),
+                        None => self.segment_of(file, None)?,
+                    }
+                }
+            };
+            let Some((pointed_id, segment, loc, loc_end, stored_excerpt)) = pointed else {
+                continue;
+            };
+            if pointed_id != segment_id {
+                segment_id = pointed_id;
+                focus = None;
+            }
             // Quote the matched words only when they come from the segment we point at; a
             // segment with no place and no text of its own borrows them from its file's
             // OCR text — unless the match came from a name segment.
@@ -1093,8 +1182,8 @@ impl<'a> Searcher<'a> {
                         if text.contains("«") {
                             let mut matched_kind: Option<String> = None;
                             self.store.db.query(
-                                "SELECT kind FROM segments WHERE id = ?",
-                                [Sql::Int(matched.1)],
+                                "SELECT kind FROM segments WHERE id = ? AND file = ?",
+                                [Sql::Int(matched.1), Sql::Int(file)],
                                 |row| {
                                     matched_kind = row.text(0);
                                     Ok(())
