@@ -125,3 +125,14 @@ for (const view of ['panel', 'window']) {
     assert.equal(f.requests.filter(r => r.op === 'search' && r.meaning).length, 2);
   });
 }
+
+test('settings retry link names what retry_failed will do', () => {
+  const source = readFileSync(join(__dirname, '../ui/settings.js'), 'utf8');
+  const code = source.match(/function retryLabel[\s\S]*?\n}\n/)[0];
+  const { retryLabel } = vm.runInNewContext(`${code}; ({ retryLabel })`);
+  assert.equal(retryLabel(2, 0).text, 'Retry failed');
+  assert.equal(retryLabel(0, 3).text, 'Resume cancelled');
+  const both = retryLabel(1, 1);
+  assert.equal(both.text, 'Retry');
+  assert.equal(both.title, 'Retry failed and resume cancelled files');
+});

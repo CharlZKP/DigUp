@@ -190,6 +190,12 @@ function renderQueues() {
   }
 }
 
+/// What the retry link says: retry_failed lifts failed files and user-cancelled (held) ones, so name what it will do.
+function retryLabel(failed, held) {
+  if (failed && held) return { text: "Retry", title: "Retry failed and resume cancelled files" };
+  return { text: held ? "Resume cancelled" : "Retry failed", title: "" };
+}
+
 /// The queue under a folder (the helper's `queue` event): "120 of 306 · 2 failed · 5 held", a thin bar while files
 /// wait, Retry for failed and held files, Cancel for waiting ones. Nothing when there's nothing to say.
 function queueLine(folder) {
@@ -204,15 +210,18 @@ function queueLine(folder) {
   line.append(element("span", null, parts.join(" · ")));
   const actions = element("span", "actions");
   const action = (text, title, command, args) => {
-    const button = element("button", "why", text);
-    button.title = title;
+    const button = element("button", "link inline", text);
+    if (title) button.title = title;
     button.onclick = () => {
       $("problem").hidden = true;
       invoke(command, args).catch(fail);
     };
     actions.append(button);
   };
-  if (root.failed || root.held) action("Retry", "Queue the failed and held files in this folder again", "retry_failed", { folder });
+  if (root.failed || root.held) {
+    const retry = retryLabel(root.failed, root.held);
+    action(retry.text, retry.title, "retry_failed", { folder });
+  }
   if (root.queued) action("Cancel", "Hold the files still waiting in this folder until you retry them", "cancel_folder", { folder });
   line.append(actions);
   if (root.queued && root.total) {
