@@ -2030,6 +2030,10 @@ fn search(args: &Arguments) -> Result<(), String> {
         total_vectors,
         encoded_ms,
     } = flow;
+    // A file deleted from disk since it was indexed is not a result: the rule
+    // `search-service` answers by (search_service.rs, `Path::new(&hit.path).exists()`),
+    // so the CLI and the app report the same rows.
+    paired.retain(|(_, hit)| Path::new(&hit.path).exists());
     // The store each paired hit rode: 0 main, 1 code, 2 the single one. `--text`
     // reads segment text straight off the store — `Searcher::new(_, false)` is the
     // file-map-only shape: no vectors, no model.
