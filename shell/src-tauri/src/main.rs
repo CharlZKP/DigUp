@@ -759,7 +759,10 @@ fn main() {
     if options.toggle && hotkey::hand_over() {
         return;
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "updater")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         // A second launch (DigUp opened again from the app grid or the Start menu) shows the window, as on the Mac; a
         // desktop shortcut's `--toggle` shows or hides the panel. The window is made once the second launch's message
         // has been answered: on Windows it comes as a message the other process waits on.
@@ -772,7 +775,6 @@ fn main() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         // The launch at login says so: DigUp then waits in the tray instead of showing its window.
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--at-login"])))
         .plugin(
@@ -1411,6 +1413,7 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
                 .collect::<Vec<_>>(),
         },
         "state": shell.snapshot(),
+        "updates": updates::enabled(),
         "updateChecks": !settings.update_checks_off,
         "installsUpdates": updates::installs_itself(),
         "version": app.package_info().version.to_string(),
@@ -1816,14 +1819,17 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
     let index = MenuItem::with_id(app, "index", "Index Now", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause Indexing", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-    let check = MenuItem::with_id(app, "check", "Check for Updates…", true, None::<&str>)?;
+    let check = updates::enabled().then(|| MenuItem::with_id(app, "check", "Check for Updates…", true, None::<&str>)).transpose()?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit DigUp", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(
-        app,
-        &[&status, &separator, &search, &open, &folders, &index, &pause, &settings, &check,
-          &PredefinedMenuItem::separator(app)?, &quit_item],
-    )?;
+    let closing = PredefinedMenuItem::separator(app)?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
+        vec![&status, &separator, &search, &open, &folders, &index, &pause, &settings];
+    if let Some(check) = check.as_ref() {
+        items.push(check);
+    }
+    items.extend([&closing as &dyn tauri::menu::IsMenuItem<tauri::Wry>, &quit_item]);
+    let menu = Menu::with_items(app, &items)?;
     // DigUp's logo, in its colors (tray_icon.rs).
     let look = tray_icon::Look::new(None, false);
     *shell.tray_look.lock().unwrap() = Some(look);

@@ -12,6 +12,11 @@ description = "DigUp for Windows and Linux: the tray icon, the hotkey and the se
 edition = "2021"
 publish = false
 
+[features]
+# In-app updates (updates.rs). `--no-default-features` builds a shell that never contacts an update feed.
+default = ["updater"]
+updater = ["dep:tauri-plugin-updater"]
+
 [build-dependencies]
 tauri-build = { version = "2.7.2", features = [] }
 
@@ -26,7 +31,7 @@ notify = "8.2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync"] }
-tauri-plugin-updater = "2.13.3"
+tauri-plugin-updater = { version = "2.13.3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

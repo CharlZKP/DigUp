@@ -62,6 +62,15 @@ function renderGeneral() {
 
 /// Updates: the daily check, and this version or the one waiting (updates.rs).
 function renderUpdates() {
+  // A build without the updater (updates.rs) has no update controls at all.
+  const on = info.updates !== false;
+  for (const id of ["update-checks", "update-info", "update-version", "check-now"]) {
+    const control = $(id).closest("label, .update-row") || $(id);
+    control.hidden = !on;
+  }
+  const heading = $("update-checks").closest("label").previousElementSibling;   // "Updates"
+  if (heading && heading.tagName === "H3") heading.hidden = !on;
+  if (!on) return;
   $("update-checks").checked = info.updateChecks;
   $("update-info").textContent = "Once a day DigUp asks GitHub for its newest version; nothing about your files is sent. "
     + (info.installsUpdates ? "Updates install with one click."
