@@ -317,6 +317,20 @@ impl IndexService {
         self.run(launch)
     }
 
+    /// A command line for the helper (`recheck`, `retry <folder>`, `cancel <folder>`, `resume`: index_service.rs): the
+    /// running one gets it, or one starts (it syncs first, as always) and gets it after.
+    pub fn send(&self, launch: &Launch, line: &str) -> Result<(), String> {
+        let live = |running: &mut Option<Indexing>| {
+            running.as_mut().is_some_and(|indexing| matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args)
+        };
+        if !live(&mut self.running.lock().unwrap()) {
+            self.run(launch)?;
+        }
+        let mut running = self.running.lock().unwrap();
+        let indexing = running.as_mut().ok_or("indexing didn't start")?;
+        writeln!(indexing.stdin, "{line}").and_then(|_| indexing.stdin.flush()).map_err(|e| e.to_string())
+    }
+
     pub fn stop(&self) {
         if let Some(indexing) = self.running.lock().unwrap().take() {
             stop(indexing.child, indexing.stdin, "stop");

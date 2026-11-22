@@ -142,7 +142,8 @@ $("change-shortcut").onclick = () => {
 
 // MARK: Folders
 
-/// How indexing goes: the status line, a bar while something's under way, the counts, and Pause or Resume.
+/// How indexing goes: the status line, a bar while something's under way, the counts, the file being read, the last
+/// recheck, and Recheck and Pause or Resume.
 function renderStatus() {
   const state = info.state || {};
   $("status-line").textContent = state.line || "";
@@ -152,11 +153,77 @@ function renderStatus() {
   if (state.pending) parts.push(`${state.pending.toLocaleString()} waiting`);
   if (state.unfinished) parts.push(`${state.unfinished.toLocaleString()} long ${state.unfinished === 1 ? "file" : "files"} to finish`);
   $("status-detail").textContent = parts.join(" · ");
+  $("status-current").hidden = !state.current;
+  $("status-current").textContent = state.current ? `Reading ${nameOf(state.current)}` : "";
+  $("status-current").title = state.current ? shown(state.current) : "";
+  const recheck = state.last_recheck;
+  $("recheck-line").hidden = !state.rechecking && !recheck;
+  $("recheck-line").textContent = state.rechecking ? "Rechecking folders…" : recheck ? `Last recheck: ${recheck.line}` : "";
+  $("recheck").hidden = !info.folders?.length;
+  $("recheck").disabled = Boolean(state.rechecking || state.paused);
   $("pause").hidden = !info.folders?.length;
-  $("pause").textContent = state.paused ? "Resume" : "Pause";
+  $("pause").textContent = pausedAny(state) ? "Resume" : "Pause";
 }
 
-$("pause").onclick = () => invoke("pause_indexing", { paused: !(info.state || {}).paused }).catch(fail);
+/// Paused here (Pause) or in the index itself (`digup queue pause`): either way Resume goes on.
+function pausedAny(state) {
+  return Boolean(state.paused || state.paused_by_cli);
+}
+
+$("pause").onclick = () => invoke("pause_indexing", { paused: !pausedAny(info.state || {}) }).catch(fail);
+$("recheck").onclick = async () => {
+  $("problem").hidden = true;
+  $("recheck").disabled = true;
+  try {
+    await invoke("recheck_folders");
+  } catch (error) {
+    fail(error);
+    $("recheck").disabled = false;
+  }
+};
+
+/// Each folder row's queue line, in place (an open "why" stays open).
+function renderQueues() {
+  for (const slot of document.querySelectorAll("#folder-rows .queue-slot")) {
+    const line = queueLine(slot.dataset.folder);
+    slot.replaceChildren(...(line ? [line] : []));
+  }
+}
+
+/// The queue under a folder (the helper's `queue` event): "120 of 306 · 2 failed · 5 held", a thin bar while files
+/// wait, Retry for failed and held files, Cancel for waiting ones. Nothing when there's nothing to say.
+function queueLine(folder) {
+  const roots = ((info.state || {}).queue || {}).roots || [];
+  const root = roots.find((item) => samePath(item.path, folder));
+  if (!root || !(root.queued || root.failed || root.held)) return null;
+  const line = element("div", "queue");
+  const parts = [`${(root.done || 0).toLocaleString()} of ${(root.total || 0).toLocaleString()} done`];
+  if (root.queued) parts.push(`${root.queued.toLocaleString()} queued`);
+  if (root.failed) parts.push(`${root.failed.toLocaleString()} failed`);
+  if (root.held) parts.push(`${root.held.toLocaleString()} held`);
+  line.append(element("span", null, parts.join(" · ")));
+  const actions = element("span", "actions");
+  const action = (text, title, command, args) => {
+    const button = element("button", "why", text);
+    button.title = title;
+    button.onclick = () => {
+      $("problem").hidden = true;
+      invoke(command, args).catch(fail);
+    };
+    actions.append(button);
+  };
+  if (root.failed || root.held) action("Retry", "Queue the failed and held files in this folder again", "retry_failed", { folder });
+  if (root.queued) action("Cancel", "Hold the files still waiting in this folder until you retry them", "cancel_folder", { folder });
+  line.append(actions);
+  if (root.queued && root.total) {
+    const bar = element("div", "bar");
+    const fill = element("div", "fill");
+    fill.style.width = `${Math.round((100 * (root.done || 0)) / root.total)}%`;
+    bar.append(fill);
+    line.append(bar);
+  }
+  return line;
+}
 
 async function loadSummaries() {
   try {
@@ -176,6 +243,7 @@ function renderFolders() {
     rows.append(folderRow(folder, summary));
     if (removing && samePath(removing, folder)) rows.append(confirmRemoval(folder, summary));
   }
+  renderQueues();
   const skipped = $("skipped-rows");
   skipped.replaceChildren();
   if (!info.skipped?.length) {
@@ -231,6 +299,11 @@ function folderRow(folder, summary, code = false) {
   if (summary?.missing || summary?.unreadable) name.append(element("span", "flag", summary.missing ? "Not connected" : "No access"));
   text.append(name, element("div", "path", shown(folder)));
   if (summary && Object.keys(summary.kinds || {}).length) text.append(element("div", "counts", countsText(summary.kinds)));
+  if (!code) {
+    const slot = element("div", "queue-slot");
+    slot.dataset.folder = folder;
+    text.append(slot);
+  }
   const side = element("div", "side");
   if (summary) {
     side.append(element("div", "indexed", summary.missing || summary.unreadable ? "Kept for when it's back"
@@ -540,6 +613,7 @@ tauri.event.listen("state", ({ payload }) => {
   const before = info.state || {};
   info.state = payload;
   renderStatus();
+  renderQueues();
   renderStorage();
   renderUpdates();
   // The code index's progress isn't in the state: its folders are asked again while the tab is up.

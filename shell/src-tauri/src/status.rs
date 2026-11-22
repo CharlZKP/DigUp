@@ -40,13 +40,66 @@ pub struct Status {
     pub paused: bool,
     /// Outside the set hours (Settings → Folders): when they begin ("01:00").
     pub held_until: Option<String>,
+    /// The index's persistent pause (`digup queue pause`), from the helper's `queue` events: it reads nothing until
+    /// resumed, whoever started it.
+    pub paused_by_cli: bool,
+    /// The last `queue` event (the queue overall and per chosen folder; code folders left out), for Settings.
+    pub queue: Value,
+    /// The last recheck's report (the helper's `recheck` event: a `RecheckReport`).
+    pub last_recheck: Value,
+    /// A Recheck was asked for and its report hasn't come yet.
+    pub rechecking: bool,
+    /// The file the helper said it read last, while a pass is under way.
+    pub current: Option<String>,
+    /// The helper refused to start: another DigUp indexer holds the index (`digup index`, or another app). Starting
+    /// it again on its exit would only be refused again.
+    pub other_indexer: bool,
 }
+
+/// What the index helper says, and exits 0, when another indexer holds the index's writer lock (index_service.rs).
+pub const OTHER_INDEXER: &str = "another DigUp indexer is running";
 
 impl Status {
     /// An index-service event (`Sources/digup/IndexService.swift`); events about the code index don't count here.
     pub fn apply(&mut self, event: &Value) {
         if event["code"] == true {
             return;
+        }
+        let name = event["event"].as_str().unwrap_or_default();
+        match name {
+            "recheck" => {
+                self.last_recheck = event["report"].clone();
+                self.rechecking = false;
+            }
+            "queue" => {
+                self.paused_by_cli = event["paused"] == true;
+                let mut queue = event.clone();
+                if let Some(roots) = queue["roots"].as_array_mut() {
+                    roots.retain(|root| root["code"] != true);
+                }
+                if let Some(fields) = queue.as_object_mut() {
+                    fields.remove("event");
+                }
+                self.queue = queue;
+            }
+            "file" => self.current = event["path"].as_str().map(String::from),
+            "idle" | "waiting" | "exit" | "ended" => {
+                self.current = None;
+                self.rechecking = false;
+            }
+            // A sync that failed answers the recheck too (its report won't come).
+            "error" if event["message"].as_str().is_some_and(|m| m.starts_with("sync failed")) => self.rechecking = false,
+            "error" if event["fatal"] == true => {
+                self.current = None;
+                self.rechecking = false;
+                self.other_indexer = event["message"] == OTHER_INDEXER;
+            }
+            // A helper that got the index works again.
+            "scanning" | "sync" if self.other_indexer => {
+                self.other_indexer = false;
+                self.activity = Activity::Idle;
+            }
+            _ => {}
         }
         let count = |key: &str| event[key].as_u64().unwrap_or(0);
         if event["files"].is_u64() {
@@ -55,7 +108,7 @@ impl Status {
             self.pending = count("pending");
             self.unfinished = count("unfinished");
         }
-        match event["event"].as_str().unwrap_or_default() {
+        match name {
             "scanning" if !matches!(self.activity, Activity::Failed(_)) => self.activity = Activity::Scanning,
             "sync" if count("new") > 0 => self.activity = Activity::Indexing { done: 0, total: count("new") },
             "sync" if event["left_out"].is_object() => {
@@ -83,7 +136,13 @@ impl Status {
                 self.missing = paths("folders");
                 self.unreadable = paths("unreadable");
             }
-            "error" if event["fatal"] == true => self.activity = Activity::Failed("Indexing stopped".into()),
+            "error" if event["fatal"] == true => {
+                self.activity = Activity::Failed(if self.other_indexer {
+                    "Another DigUp indexer is running".into()
+                } else {
+                    "Indexing stopped".into()
+                })
+            }
             // The helper is gone: whatever it was doing is over.
             "exit" | "ended" => {
                 if matches!(self.activity, Activity::Starting | Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. }) {
@@ -92,6 +151,33 @@ impl Status {
             }
             _ => {}
         }
+    }
+
+    /// Recheck was asked of the helper: its report is on the way.
+    pub fn begin_recheck(&mut self) {
+        self.rechecking = true;
+    }
+
+    /// The last recheck in a line: "12 moved · 3 copied · 1 modified · 0 removed — 1 queued". New and modified files
+    /// are what it queued; moves, copies and touches reuse what's indexed.
+    pub fn recheck_line(&self) -> Option<String> {
+        let report = self.last_recheck.as_object()?;
+        let count = |key: &str| report.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let mut parts = vec![format!("{} moved", number(count("moved"))), format!("{} copied", number(count("copied")))];
+        if count("added") > 0 {
+            parts.push(format!("{} new", number(count("added"))));
+        }
+        parts.push(format!("{} modified", number(count("modified"))));
+        parts.push(format!("{} removed", number(count("removed"))));
+        if count("deferred") > 0 {
+            parts.push(format!("{} changing, checked again later", number(count("deferred"))));
+        }
+        Some(format!("{} — {} queued", parts.join(" · "), number(count("added") + count("modified"))))
+    }
+
+    /// Paused either way: here (Pause Indexing) or in the index itself (`digup queue pause`).
+    pub fn paused_any(&self) -> bool {
+        self.paused || self.paused_by_cli
     }
 
     /// One line for the tray and the window: "Indexing 42% · 120 of 306", "306 files indexed".
@@ -113,8 +199,9 @@ impl Status {
             // Held or paused, no index helper runs to say it has started: what's indexed stands.
             Activity::Starting if !self.paused && self.held_until.is_none() => "Starting…".into(),
             Activity::Scanning => "Checking folders…".into(),
-            Activity::Indexing { done, total } => format!("Indexing {}% · {} of {}", percent(done, total), number(done), number(total)),
-            Activity::Finishing { done, total, files } => {
+            // Paused in the index, a pass the helper set up reads nothing.
+            Activity::Indexing { done, total } if !self.paused_by_cli => format!("Indexing {}% · {} of {}", percent(done, total), number(done), number(total)),
+            Activity::Finishing { done, total, files } if !self.paused_by_cli => {
                 let which = if files > 0 { format!("{} long {}", number(files), plural(files, "file", "files")) } else { "long files".into() };
                 format!("Reading the rest of {which} · {}%", percent(done, total))
             }
@@ -122,6 +209,7 @@ impl Status {
                 let waiting = format!("{} {} waiting", number(self.pending), plural(self.pending, "file", "files"));
                 match &self.held_until {
                     _ if self.paused => format!("Paused · {waiting}"),
+                    _ if self.paused_by_cli => format!("Paused (from the command line) · {waiting}"),
                     Some(start) => format!("{waiting} · indexing from {start}"),
                     None => format!("{waiting} to be indexed"),
                 }
@@ -130,6 +218,7 @@ impl Status {
                 let indexed = format!("{} {} indexed", number(self.searchable), plural(self.searchable, "file", "files"));
                 match &self.held_until {
                     _ if self.paused => format!("{indexed} · paused"),
+                    _ if self.paused_by_cli => format!("{indexed} · paused (from the command line)"),
                     Some(start) => format!("{indexed} · indexing from {start}"),
                     None => indexed,
                 }
@@ -142,7 +231,7 @@ impl Status {
         if model["state"] == "downloading" {
             return Some(format!("Downloading model · {}%", (fraction(model) * 100.0) as u64));
         }
-        if self.paused && self.pending > 0 {
+        if self.paused_any() && self.pending > 0 {
             return Some("Indexing paused".into());
         }
         match self.activity {
@@ -153,7 +242,7 @@ impl Status {
 
     /// Something is under way or can't start: Index Now has nothing to add.
     pub fn busy(&self, model: &Value) -> bool {
-        model["state"] != "ready" || self.measuring || self.paused || self.held_until.is_some()
+        model["state"] != "ready" || self.measuring || self.paused_any() || self.held_until.is_some()
             || matches!(self.activity, Activity::Indexing { .. } | Activity::Finishing { .. })
     }
 
@@ -163,7 +252,7 @@ impl Status {
             return Some(fraction(model));
         }
         match self.activity {
-            Activity::Indexing { done, total } | Activity::Finishing { done, total, .. } if total > 0 => {
+            Activity::Indexing { done, total } | Activity::Finishing { done, total, .. } if total > 0 && !self.paused_by_cli => {
                 Some(done as f64 / total as f64)
             }
             _ => None,
@@ -219,6 +308,19 @@ impl Status {
                 Activity::Failed(_) => "failed",
             },
             "model": model,
+            // Recheck and the queue (plan §2.7): the report and its line, the persistent pause, the queue per folder.
+            "last_recheck": match self.recheck_line() {
+                Some(line) => json!({"line": line, "report": self.last_recheck}),
+                None => Value::Null,
+            },
+            "rechecking": self.rechecking,
+            "paused_by_cli": self.paused_by_cli,
+            "queue": self.queue,
+            "current": match self.activity {
+                Activity::Indexing { .. } | Activity::Finishing { .. } if !self.paused_by_cli => json!(self.current),
+                _ => Value::Null,
+            },
+            "otherIndexer": self.other_indexer,
         })
     }
 }
@@ -297,6 +399,83 @@ mod tests {
         held.held_until = None;
         held.paused = true;
         assert_eq!(held.line(true, &ready), "Paused · 4 files waiting");
+    }
+
+    #[test]
+    fn recheck_reports() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        assert_eq!(status.snapshot(true, &ready)["last_recheck"], Value::Null);
+        status.begin_recheck();
+        assert_eq!(status.snapshot(true, &ready)["rechecking"], true);
+        status.apply(&json!({"event": "recheck", "code": false,
+                             "report": {"moved": 12, "copied": 3, "modified": 1, "removed": 0, "added": 0}}));
+        let snapshot = status.snapshot(true, &ready);
+        assert_eq!(snapshot["last_recheck"]["line"], "12 moved · 3 copied · 1 modified · 0 removed — 1 queued");
+        assert_eq!(snapshot["last_recheck"]["report"]["moved"], 12);
+        assert_eq!(snapshot["rechecking"], false);
+        status.apply(&json!({"event": "recheck", "code": false, "report": {"moved": 1204, "copied": 3, "added": 12}}));
+        assert_eq!(status.recheck_line().as_deref(),
+                   Some("1,204 moved · 3 copied · 12 new · 0 modified · 0 removed — 12 queued"));
+        // The code index's recheck isn't the folders'.
+        status.apply(&json!({"event": "recheck", "code": true, "report": {"moved": 1}}));
+        assert_eq!(status.recheck_line().as_deref(),
+                   Some("1,204 moved · 3 copied · 12 new · 0 modified · 0 removed — 12 queued"));
+        // A helper that ends before its report: no longer rechecking.
+        status.begin_recheck();
+        status.apply(&json!({"event": "ended", "status": 0}));
+        assert_eq!(status.snapshot(true, &ready)["rechecking"], false);
+    }
+
+    #[test]
+    fn the_queue_and_its_pause() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({"event": "idle", "files": 70, "searchable": 66, "pending": 4, "unfinished": 0}));
+        status.apply(&json!({"event": "queue", "paused": true, "total": 80, "queued": 4, "running": 0, "done": 66,
+                             "failed": 1, "held": 0, "roots": [
+                                 {"path": "/a", "code": false, "total": 70, "done": 66, "queued": 4, "failed": 1, "held": 0},
+                                 {"path": "/c", "code": true, "total": 10, "done": 10, "queued": 0, "failed": 0, "held": 0}]}));
+        let snapshot = status.snapshot(true, &ready);
+        assert_eq!(snapshot["paused_by_cli"], true);
+        assert_eq!(snapshot["queue"]["roots"].as_array().map(Vec::len), Some(1), "code folders left out");
+        assert_eq!(snapshot["queue"]["roots"][0]["path"], "/a");
+        assert_eq!(snapshot["queue"]["failed"], 1);
+        assert_eq!(status.line(true, &ready), "Paused (from the command line) · 4 files waiting");
+        assert!(status.busy(&ready));
+        // Paused, a pass the helper set up reads nothing: the line says paused, not indexing.
+        status.apply(&json!({"event": "sync", "new": 4, "files": 70, "searchable": 66, "pending": 4}));
+        assert_eq!(status.line(true, &ready), "Paused (from the command line) · 4 files waiting");
+        assert_eq!(status.progress(&ready), None);
+        status.apply(&json!({"event": "queue", "paused": false, "total": 80, "queued": 4, "running": 1, "done": 66,
+                             "failed": 1, "held": 0, "roots": []}));
+        assert_eq!(status.snapshot(true, &ready)["paused_by_cli"], false);
+        assert_eq!(status.line(true, &ready), "Indexing 0% · 0 of 4");
+        // The file being read, while a pass is under way.
+        status.apply(&json!({"event": "file", "done": 1, "total": 4, "path": "/a/report.pdf", "state": "done"}));
+        assert_eq!(status.snapshot(true, &ready)["current"], "/a/report.pdf");
+        status.apply(&json!({"event": "idle", "files": 70, "searchable": 70, "pending": 0, "unfinished": 0}));
+        assert_eq!(status.snapshot(true, &ready)["current"], Value::Null);
+        let mut cli = Status::default();
+        cli.apply(&json!({"event": "queue", "paused": true, "roots": []}));
+        cli.apply(&json!({"event": "idle", "files": 306, "searchable": 306, "pending": 0, "unfinished": 0}));
+        assert_eq!(cli.line(true, &ready), "306 files indexed · paused (from the command line)");
+    }
+
+    #[test]
+    fn another_indexer_is_said_and_not_restarted() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.apply(&json!({"event": "error", "message": OTHER_INDEXER, "fatal": true}));
+        assert_eq!(status.line(true, &ready), "⚠︎ Another DigUp indexer is running");
+        assert!(status.other_indexer);
+        status.apply(&json!({"event": "ended", "status": 0, "owed": true}));
+        assert_eq!(status.line(true, &ready), "⚠︎ Another DigUp indexer is running");
+        assert!(status.other_indexer, "its exit doesn't clear it: the app mustn't start it over and over");
+        // A helper that got the index works again.
+        status.apply(&json!({"event": "scanning", "checked": 0}));
+        assert!(!status.other_indexer);
+        assert_eq!(status.line(true, &ready), "Checking folders…");
     }
 
     #[test]

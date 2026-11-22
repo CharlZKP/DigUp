@@ -92,8 +92,13 @@
           <div class="status-line" id="status-line"></div>
           <div class="bar" id="status-bar" hidden><div class="fill" id="status-fill"></div></div>
           <div class="status-detail" id="status-detail"></div>
+          <div class="status-detail status-current" id="status-current" hidden></div>
+          <div class="status-detail" id="recheck-line" hidden></div>
         </div>
-        <button id="pause" hidden>Pause</button>
+        <div class="status-actions">
+          <button id="recheck" hidden title="Look for moved, copied and changed files without reading everything again">Recheck</button>
+          <button id="pause" hidden>Pause</button>
+        </div>
       </div>
 
       <h3>Folders to search</h3>

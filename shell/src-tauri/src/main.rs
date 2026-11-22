@@ -70,9 +70,10 @@ struct Shell {
     watcher: Mutex<Option<FolderWatcher>>,
     /// Code search's folders, watched apart: their changes reach the code index a minute after the code goes quiet.
     code_watcher: Mutex<Option<FolderWatcher>>,
-    /// The tray menu's first line (what's going on), Index Now, and Pause or Resume Indexing.
+    /// The tray menu's first line (what's going on), Index Now, Recheck Folders, and Pause or Resume Indexing.
     status_item: Mutex<Option<MenuItem<Wry>>>,
     index_item: Mutex<Option<MenuItem<Wry>>>,
+    recheck_item: Mutex<Option<MenuItem<Wry>>>,
     pause_item: Mutex<Option<MenuItem<Wry>>>,
     /// The tray's menu, and the waiting update's line in it with a line under it (while one waits).
     tray_menu: Mutex<Option<Menu<Wry>>>,
@@ -706,6 +707,25 @@ fn index_now(app: AppHandle) {
     run_index(&app);
 }
 
+/// Settings' Recheck: the folders are walked again for moves, copies and changes (rescan, not reindex: what moved keeps
+/// its index; only new and modified files are queued). The report comes as the helper's `recheck` event.
+#[tauri::command]
+fn recheck_folders(app: AppHandle) -> Result<(), String> {
+    recheck(&app)
+}
+
+/// A folder's failed (and held) files back in the queue; without a folder, every one's.
+#[tauri::command]
+fn retry_failed(app: AppHandle, folder: Option<String>) -> Result<(), String> {
+    send_index(&app, &folder.map_or_else(|| "retry".to_string(), |folder| format!("retry {folder}")))
+}
+
+/// What's still queued under a folder is held: not read until it's retried.
+#[tauri::command]
+fn cancel_folder(app: AppHandle, folder: String) -> Result<(), String> {
+    send_index(&app, &format!("cancel {folder}"))
+}
+
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     quit(&app);
@@ -791,6 +811,7 @@ fn main() {
             ask, estimate, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
+            recheck_folders, retry_failed, cancel_folder,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
             remove_code_folder, turn_off_code, set_code_editor, window_resized, copy_file, relative_path_text, copy_text, drag_out, set_hotkey, hold_hotkey,
             set_tray_click, check_for_updates, offer_update, set_update_checks, set_mcp_claude, open_licenses
@@ -878,6 +899,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         status: Mutex::new(Status::default()),
         status_item: Mutex::new(None),
         index_item: Mutex::new(None),
+        recheck_item: Mutex::new(None),
         pause_item: Mutex::new(None),
         tray_menu: Mutex::new(None),
         update_item: Mutex::new(None),
@@ -1068,12 +1090,8 @@ fn may_index(shell: &Shell) -> bool {
         }
 }
 
-/// Has the index helper sync and index.
-fn run_index(app: &AppHandle) {
-    let shell = app.state::<Arc<Shell>>();
-    if !may_index(&shell) {
-        return;
-    }
+/// The index helper's launch now.
+fn next_index_launch(shell: &Shell) -> Launch {
     let mut launch = shell.index_launch();
     // A helper that died on the spot hands the next one the file it was last seen reading (the
     // head-marking fallback covers notes from spawns without that knowledge): the pathless
@@ -1082,9 +1100,45 @@ fn run_index(app: &AppHandle) {
     if let Some(file) = shell.crash_file.lock().unwrap().take() {
         launch.env.push(("DIGUP_STOPPED_FILE".to_string(), file));
     }
-    if let Err(error) = shell.index.run(&launch) {
+    launch
+}
+
+/// Has the index helper sync and index.
+fn run_index(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>();
+    if !may_index(&shell) {
+        return;
+    }
+    if let Err(error) = shell.index.run(&next_index_launch(&shell)) {
         set_status(app, &format!("Indexing couldn't start: {error}"));
     }
+}
+
+/// A command for the index helper (Recheck, Retry, Cancel, Resume): the running one gets it, or one starts for it. Not
+/// while indexing may not run: the words say why.
+fn send_index(app: &AppHandle, line: &str) -> Result<(), String> {
+    let shell = app.state::<Arc<Shell>>();
+    if shell.folders().is_empty() {
+        return Err("Choose a folder first".into());
+    }
+    if !may_index(&shell) {
+        let status = shell.status.lock().unwrap();
+        return Err(match &status.held_until {
+            _ if status.paused => "Indexing is paused: resume it first".into(),
+            Some(start) => format!("Indexing waits for its hours: from {start}"),
+            None if !shell.model_ready() => "Indexing starts once the model has downloaded".into(),
+            None => "Indexing can't start right now".into(),
+        });
+    }
+    shell.index.send(&next_index_launch(&shell), line).map_err(|error| format!("Indexing couldn't start: {error}"))
+}
+
+/// Recheck: the helper walks the folders again and reports what moved, was copied or changed.
+fn recheck(app: &AppHandle) -> Result<(), String> {
+    send_index(app, "recheck")?;
+    app.state::<Arc<Shell>>().status.lock().unwrap().begin_recheck();
+    changed(app);
+    Ok(())
 }
 
 /// Code changed in code search's folders: the code index syncs.
@@ -1817,6 +1871,7 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open DigUp", true, None::<&str>)?;
     let folders = MenuItem::with_id(app, "folders", "Choose Folders…", true, None::<&str>)?;
     let index = MenuItem::with_id(app, "index", "Index Now", true, None::<&str>)?;
+    let recheck_item = MenuItem::with_id(app, "recheck", "Recheck Folders", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause Indexing", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let check = updates::enabled().then(|| MenuItem::with_id(app, "check", "Check for Updates…", true, None::<&str>)).transpose()?;
@@ -1824,7 +1879,7 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
     let separator = PredefinedMenuItem::separator(app)?;
     let closing = PredefinedMenuItem::separator(app)?;
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
-        vec![&status, &separator, &search, &open, &folders, &index, &pause, &settings];
+        vec![&status, &separator, &search, &open, &folders, &index, &recheck_item, &pause, &settings];
     if let Some(check) = check.as_ref() {
         items.push(check);
     }
@@ -1845,8 +1900,13 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
                 let _ = show_setup(app);
             }),
             "index" => run_index(app),
+            "recheck" => {
+                if let Err(error) = recheck(app) {
+                    set_status(app, &error);
+                }
+            }
             "pause" => {
-                let paused = app.state::<Arc<Shell>>().status.lock().unwrap().paused;
+                let paused = app.state::<Arc<Shell>>().status.lock().unwrap().paused_any();
                 set_paused(app, !paused);
             }
             "settings" => later(app, |app| {
@@ -1878,6 +1938,7 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
         .build(app)?;
     *shell.status_item.lock().unwrap() = Some(status);
     *shell.index_item.lock().unwrap() = Some(index);
+    *shell.recheck_item.lock().unwrap() = Some(recheck_item);
     *shell.pause_item.lock().unwrap() = Some(pause);
     *shell.tray_menu.lock().unwrap() = Some(menu);
     Ok(())
@@ -1915,10 +1976,15 @@ fn held_now(app: &AppHandle) {
 }
 
 /// Pause Indexing stops the index helper (what it was reading is read again later) and starts none until Resume; search
-/// goes on. As on the Mac, a new launch isn't paused.
+/// goes on. As on the Mac, a new launch isn't paused. Resume also lifts the index's own pause (`digup queue pause`),
+/// which the helper keeps until it's told `resume`.
 fn set_paused(app: &AppHandle, paused: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    shell.status.lock().unwrap().paused = paused;
+    let by_cli = {
+        let mut status = shell.status.lock().unwrap();
+        status.paused = paused;
+        status.paused_by_cli
+    };
     if paused {
         // It may take a moment to leave (up to two seconds): not on the main thread.
         let stopping = shell.clone();
@@ -1926,7 +1992,13 @@ fn set_paused(app: &AppHandle, paused: bool) {
     }
     changed(app);
     if !paused {
-        run_index(app);
+        if by_cli {
+            if let Err(error) = send_index(app, "resume") {
+                set_status(app, &error);
+            }
+        } else {
+            run_index(app);
+        }
     }
 }
 
@@ -1948,13 +2020,17 @@ fn changed(app: &AppHandle) {
     if let Some(index) = shell.index_item.lock().unwrap().as_ref() {
         let _ = index.set_enabled(folders && snapshot["busy"] == false);
     }
+    let paused = snapshot["paused"] == true || snapshot["paused_by_cli"] == true;
+    if let Some(recheck) = shell.recheck_item.lock().unwrap().as_ref() {
+        let _ = recheck.set_enabled(folders && snapshot["rechecking"] == false && snapshot["paused"] == false);
+    }
     if let Some(pause) = shell.pause_item.lock().unwrap().as_ref() {
-        let _ = pause.set_text(if snapshot["paused"] == true { "Resume Indexing" } else { "Pause Indexing" });
+        let _ = pause.set_text(if paused { "Resume Indexing" } else { "Pause Indexing" });
         let _ = pause.set_enabled(folders);
     }
     update_line(app, &shell);
     // The ring when it moves a step, the bars when paused, a dot while an update waits.
-    let look = tray_icon::Look::new(snapshot["progress"].as_f64(), snapshot["paused"] == true)
+    let look = tray_icon::Look::new(snapshot["progress"].as_f64(), paused)
         .with_update(!snapshot["update"].is_null());
     let mut shown = shell.tray_look.lock().unwrap();
     if shown.is_some() && *shown != Some(look) && tray_host_present(&shell) {
@@ -2150,7 +2226,8 @@ fn index_ended(app: &AppHandle, event: &Value) {
     } else {
         event["owed"] == true && status == 0
     };
-    if again {
+    // Another indexer holds the index: a new helper would be refused the same way, so none starts until asked.
+    if again && !shell.status.lock().unwrap().other_indexer {
         run_index(app);
     }
 }

@@ -31,6 +31,12 @@ main.settings h3:first-child { margin-top: 14px; }
 .status-line { font-size: 13px; font-weight: 600; }
 .status-detail { font-size: 11px; color: var(--secondary); margin-top: 4px; }
 .status-card .bar { margin-top: 7px; }
+.status-card { flex-wrap: wrap; }
+.status-actions { flex: none; display: flex; gap: 8px; }
+.status-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .queue { font-size: 11px; color: var(--secondary); margin-top: 3px; font-variant-numeric: tabular-nums; }
+.row .queue .bar { height: 3px; margin-top: 4px; max-width: 240px; }
+.row .queue .actions { display: inline-flex; gap: 10px; margin-left: 6px; }
 
 .list .row { display: flex; align-items: center; gap: 12px; padding: 9px 12px; border-top: 1px solid var(--line); }
 .list .row:first-child { border-top: 0; }
