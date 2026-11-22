@@ -639,3 +639,37 @@ fn a_readable_move_wins_over_a_placeholder_of_the_same_name() {
     );
     assert_eq!(p.actions, vec![Action::Moved { id: 1, at: 0 }]);
 }
+
+/// M3: an unchanged file whose row has no identity (an index an older build made: `0:0`) or
+/// another one (a remounted disk's new `st_dev`) takes the file's, so its next move is found
+/// by identity, without reading it. An unknown identity never replaces a known one.
+#[test]
+fn an_unchanged_row_takes_the_files_identity_when_its_own_is_unknown_or_other() {
+    let mut fake = Fake::default();
+    let p = run(
+        &[
+            cand("/r/a", 10, 1.0, 1, 5),
+            cand("/r/b", 10, 1.0, 2, 6),
+            cand("/r/c", 10, 1.0, 0, 0),
+            cand("/r/d", 10, 1.0, 1, 8),
+        ],
+        &[
+            row(1, "/r/a", 10, 1.0, 0, 0),
+            row(2, "/r/b", 10, 1.0, 1, 6),
+            row(3, "/r/c", 10, 1.0, 1, 7),
+            row(4, "/r/d", 10, 1.0, 1, 8),
+        ],
+        &mut fake,
+    );
+    assert_eq!(
+        p.actions,
+        vec![
+            Action::Reidentified { id: 1, at: 0 },
+            Action::Reidentified { id: 2, at: 1 },
+            Action::Unchanged { id: 3 },
+            Action::Unchanged { id: 4 },
+        ]
+    );
+    assert_eq!(p.report.unchanged, 4);
+    assert!(fake.live_calls.is_empty() && fake.stored_calls.is_empty());
+}

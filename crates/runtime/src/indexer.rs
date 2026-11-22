@@ -370,6 +370,7 @@ impl Indexer {
             for action in &plan.actions {
                 let readable = match action {
                     Action::Unchanged { id }
+                    | Action::Reidentified { id, .. }
                     | Action::Touched { id, .. }
                     | Action::Changed { id, .. }
                     | Action::Moved { id, .. }
@@ -385,6 +386,18 @@ impl Indexer {
                 }
                 match action {
                     Action::Unchanged { .. } => summary.unchanged += 1,
+                    Action::Reidentified { id, at } => {
+                        let file = &crawl.candidates[*at];
+                        self.store.db.run(
+                            "UPDATE files SET inode = ?, device = ? WHERE id = ?",
+                            vec![
+                                Sql::Int(file.inode as i64),
+                                Sql::Int(file.device as i64),
+                                Sql::Int(*id),
+                            ],
+                        )?;
+                        summary.unchanged += 1;
+                    }
                     Action::Touched { id, at, hash } => {
                         let file = &crawl.candidates[*at];
                         self.set_stat(*id, file)?;

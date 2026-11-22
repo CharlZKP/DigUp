@@ -546,3 +546,35 @@ fn a_moved_placeholder_keeps_its_row_and_vectors() {
     );
     assert_eq!(fx.calls(), first);
 }
+
+/// M3: an index an older build made has every identity `0:0`. The first sync gives unchanged
+/// rows the files' identities, so a later move is found by identity: nothing read.
+#[test]
+fn an_unchanged_row_gains_its_identity_and_a_later_move_reads_nothing() {
+    let fx = Fixture::new();
+    build_tree(&fx);
+    fx.pass();
+    fx.db()
+        .execute("UPDATE files SET inode = 0, device = 0", [])
+        .unwrap();
+    let s = fx.pass();
+    assert_eq!(s.unchanged, TREE as i64);
+    let unknown: i64 = fx
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE inode = 0 AND device = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unknown, 0, "unchanged rows took the files' identities");
+
+    let first = fx.calls();
+    let before = fx.segments();
+    std::fs::create_dir_all(fx.root.join("new")).unwrap();
+    std::fs::rename(fx.root.join("old"), fx.root.join("new/deeper")).unwrap();
+    let s = fx.pass();
+    assert_eq!(fx.calls(), first);
+    assert_tree_moved(&fx, &before, &s);
+    assert_eq!(s.report.hashed, 0, "identity decides: nothing read");
+}

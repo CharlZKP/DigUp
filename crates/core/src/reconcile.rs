@@ -84,6 +84,10 @@ impl Placeholder for (String, i64, f64) {
 pub enum Action {
     /// Same path, size, mtime and kind.
     Unchanged { id: i64 },
+    /// Unchanged, but the row's identity is unknown (`(0, 0)`: an older build, a failed open)
+    /// or another than the file's known one (a remount's new device): the row takes the file's.
+    /// Counted as unchanged.
+    Reidentified { id: i64, at: usize },
     /// Same path and bytes, a new mtime: the row takes the new stat, nothing is embedded.
     Touched { id: i64, at: usize, hash: String },
     /// Same path, other bytes (or kind): queued again. `hash` is the new content when it was read.
@@ -323,7 +327,16 @@ pub fn plan<D: Placeholder>(
             let action = if row.kind != file.kind || row.size != file.size {
                 Action::Changed { id, at, hash: None }
             } else if same_time(row.mtime, file.mtime) {
-                Action::Unchanged { id }
+                // Path, size and mtime agree, so the file's own identity is the row's from now
+                // on: a row an older build left at `0:0`, or one a remount renumbered, gets
+                // moves by identity again. An unknown one never replaces a known one. (This is
+                // no identity match: that rule, for new paths, still asks for size + mtime.)
+                match identity(file.device, file.inode) {
+                    Some(known) if identity(row.device, row.inode) != Some(known) => {
+                        Action::Reidentified { id, at }
+                    }
+                    _ => Action::Unchanged { id },
+                }
             } else if p.stored(index).is_none() {
                 Action::Changed { id, at, hash: None }
             } else {
@@ -342,7 +355,7 @@ pub fn plan<D: Placeholder>(
                 }
             };
             p.status[index] = match &action {
-                Action::Unchanged { .. } => Status::Present {
+                Action::Unchanged { .. } | Action::Reidentified { .. } => Status::Present {
                     live: Some((file.path.clone(), file.size, file.mtime)),
                 },
                 Action::Touched { hash, .. } => {
@@ -515,7 +528,7 @@ pub fn plan<D: Placeholder>(
     };
     for action in &out {
         match action {
-            Action::Unchanged { .. } => report.unchanged += 1,
+            Action::Unchanged { .. } | Action::Reidentified { .. } => report.unchanged += 1,
             Action::Touched { .. } => report.touched += 1,
             Action::Changed { .. } => report.modified += 1,
             Action::Moved { .. } => report.moved += 1,
