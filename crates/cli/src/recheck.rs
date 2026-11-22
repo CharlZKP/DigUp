@@ -50,17 +50,23 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
     let index_folder = args.index_folder();
     let store = IndexStore::open(&index_folder, args.store_file()).map_err(|e| e.to_string())?;
     let named: Vec<PathBuf> = args.positional[1..].iter().map(|p| folder_url(p)).collect();
+    let roots: Vec<PathBuf> = store
+        .roots()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|root| root.code == code)
+        .map(|root| PathBuf::from(root.path))
+        .collect();
+    // Named folders widen to every root (review M5): a walk of one subfolder sees only the rows
+    // under it, so a move into it from elsewhere in the roots would be a new file (re-embedded)
+    // and its old row removed later. The whole roots are walked; nothing is read that isn't
+    // needed (unchanged files are a stat each).
     let folders: Vec<PathBuf> = if named.is_empty() {
-        store
-            .roots()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|root| root.code == code)
-            .map(|root| PathBuf::from(root.path))
-            .collect()
+        roots.clone()
     } else {
-        named.clone()
+        widened(&named, &roots)
     };
+    let widened_to_roots = !named.is_empty() && folders != named;
     if folders.is_empty() {
         return Err(
             "which folders? e.g. digup recheck ~/Pictures (this index has no folders yet)"
@@ -121,6 +127,7 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
         row.insert("queued".into(), json!(queued));
         row.insert("queued_paths".into(), json!(queued_paths));
         row.insert("missing_roots".into(), json!(missing));
+        row.insert("widened_to_roots".into(), json!(widened_to_roots));
         row.insert(
             "folders".into(),
             json!(folders
@@ -150,6 +157,9 @@ pub(crate) fn recheck(args: &Arguments) -> Result<(), String> {
             "missing folders (their files are kept): {}",
             spelled.join(", ")
         );
+    }
+    if widened_to_roots {
+        println!("rechecked all the index's folders (moves into or out of the named ones are kept as moves)");
     }
     if dry_run {
         println!("dry run: nothing was changed");
@@ -369,6 +379,32 @@ fn has_files(store: &IndexStore) -> digup_core::db::Result<bool> {
     Ok(any)
 }
 
+/// The folders a recheck of `named` walks: every root, plus each named folder outside all of
+/// them; a folder inside another one walked is left out (it is walked with it).
+fn widened(named: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
+    use digup_core::paths;
+    let spelled = |p: &PathBuf| paths::standardize(&paths::to_slashes(&p.to_string_lossy()));
+    let inside =
+        |child: &str, parent: &str| child == parent || child.starts_with(&paths::bound(parent));
+    let mut all: Vec<PathBuf> = roots.to_vec();
+    all.extend(named.iter().cloned());
+    let texts: Vec<String> = all.iter().map(spelled).collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, folder) in all.iter().enumerate() {
+        let text = texts[i].as_str();
+        let covered = texts
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != i && inside(text, other) && (text != other || j < i));
+        if !covered && !kept.contains(&text) {
+            kept.push(text);
+            out.push(folder.clone());
+        }
+    }
+    out
+}
+
 /// What a sync would do, planned without writing (`--dry-run`).
 struct DryRun {
     report: digup_core::reconcile::RecheckReport,
@@ -396,12 +432,11 @@ fn dry_plan(
         .filter(|path| !std::path::Path::new(path).exists())
         .map(|path| paths::bound(path))
         .collect();
-    let dataless: Vec<String> = crawl.dataless.iter().map(|(p, _, _)| p.clone()).collect();
     let mut lookup = ReadOnlyHashes { store, error: None };
     let plan = reconcile::plan(
         &crawl.candidates,
         &existing,
-        &dataless,
+        &crawl.dataless,
         &vanished,
         &mut lookup,
     );
@@ -424,7 +459,7 @@ fn dry_plan(
     })
 }
 
-/// The indexer's hash lookup (`indexer.rs` `DiskHashes`), for the dry run: the stored hash when
+/// The indexer's hash lookup (`indexer.rs` `DiskHashes`, kept in step with it), for the dry run: the stored hash when
 /// it was taken at the row's stat, else the file read whole.
 struct ReadOnlyHashes<'a> {
     store: &'a IndexStore,
@@ -454,7 +489,8 @@ impl digup_core::reconcile::HashLookup for ReadOnlyHashes<'_> {
             mtime,
             inode: 0,
             device: 0,
-            dataless: false,
+            // As the indexer's: a file that went online-only since the crawl is never opened.
+            dataless: digup_core::crawler::file_info(path).is_some_and(|info| info.dataless),
         };
         match digup_core::content_hash::full(path, &info) {
             Ok(FullHash::Hash(hash)) => Hashed::Hash(hash),

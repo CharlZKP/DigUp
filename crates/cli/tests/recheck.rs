@@ -347,3 +347,25 @@ fn a_dry_run_holds_no_write_transaction_while_it_hashes() {
         .unwrap();
     assert_eq!(rows, 6);
 }
+
+/// Review M5: a recheck of one folder inside the index's roots still sees moves into it from
+/// elsewhere in the roots — moved, not added and re-embedded.
+#[test]
+fn rechecking_a_subfolder_keeps_a_move_into_it() {
+    let fixture = Fixture::indexed();
+    std::fs::create_dir_all(fixture.root.join("archive")).unwrap();
+    std::fs::rename(fixture.root.join("sub"), fixture.root.join("archive/sub")).unwrap();
+    let archive = fixture.root.join("archive").to_string_lossy().into_owned();
+    let report = fixture.json(&["recheck", &archive, "--json"]);
+    assert_eq!(report["moved"], 3, "{report}");
+    assert_eq!(report["added"], 0, "{report}");
+    assert_eq!(report["removed"], 0, "{report}");
+    assert_eq!(report["queued"], 0, "{report}");
+    assert!(
+        fixture.pending_paths().is_empty(),
+        "{:?}",
+        fixture.pending_paths()
+    );
+    let again = fixture.recheck();
+    assert_eq!(again["unchanged"], 5, "{again}");
+}
