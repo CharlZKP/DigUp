@@ -12,9 +12,10 @@
 //! the backfill if allowed; then the code index the same way; then the rest of
 //! long files. Between batches it yields to stop and to "backfill off" at
 //! once, and to a new sync once indexing has had about as long as the last
-//! sync took (`yield_at`). When it's done it keeps a warm model for `linger`
-//! seconds, then exits. Before the model has downloaded it only syncs, says
-//! it's "waiting", and exits.
+//! sync took (`yield_at`). Last, still under the backfill's rules, it hashes
+//! files indexed before content hashes were kept (no model). When it's done it
+//! keeps a warm model for `linger` seconds, then exits. Before the model has
+//! downloaded it only syncs, says it's "waiting", and exits.
 //!
 //! The command thread speaks to the loop through atomics (the flags) and a
 //! condvar (the wake) — Swift's NSLock over four Bools and a `yieldAt` date,
@@ -416,6 +417,22 @@ fn serve_loop(shared: &Arc<Shared>, new_files_limit: i64, linger: f64) -> Result
             && unfinished_files(&state) > 0
         {
             if !finish_long_files(&mut state, flags) {
+                break;
+            }
+            if flags.sync_requested.load(Ordering::SeqCst)
+                || flags.code_sync_requested.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+        }
+        // Then, with nothing else to do: content hashes for rows indexed before the content
+        // tables existed (reads files, never the model; skips placeholders and changed files).
+        if flags.backfill()
+            && pending_count(&state, false) == 0
+            && pending_count(&state, true) == 0
+            && unfinished_files(&state) == 0
+        {
+            if !hash_backfill(&mut state, flags) {
                 break;
             }
             if flags.sync_requested.load(Ordering::SeqCst)
@@ -828,6 +845,46 @@ fn finish_long_files(state: &mut Serve, flags: &Flags) -> bool {
             false
         }
     }
+}
+
+/// The hash backfill (`Indexer::hash_backfill`) of both indexes, yielding as the rest of long
+/// files does. Each indexer remembers how far it got, so once through, a pass costs one query.
+/// A "hashes" event (only when something was read) says what it did; false: a database error,
+/// which is fatal like the other steps'.
+fn hash_backfill(state: &mut Serve, flags: &Flags) -> bool {
+    let has_code = state.code.is_some();
+    let should_stop = &|| flags.should_stop_rest(has_code);
+    for code in [false, true] {
+        if code && !has_code {
+            continue;
+        }
+        match part_mut(state, code)
+            .indexer
+            .hash_backfill(None, should_stop)
+        {
+            Ok(done) => {
+                if done.hashed + done.skipped > 0 {
+                    emit(&serde_json::json!({
+                        "event": "hashes",
+                        "hashed": done.hashed,
+                        "skipped": done.skipped,
+                        "finished": done.finished,
+                        "code": code,
+                    }));
+                }
+                if !done.finished {
+                    return true;
+                }
+            }
+            Err(error) => {
+                emit(
+                    &serde_json::json!({"event": "error", "message": error.to_string(), "fatal": true}),
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// `left(_:of:)`: new files a run stopped before (a sync or stop came first),

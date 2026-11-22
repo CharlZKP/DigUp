@@ -21,7 +21,7 @@ use std::time::{Instant, SystemTime};
 
 use digup_core::content_hash::{self, FullHash};
 use digup_core::costs::MeasuredCosts;
-use digup_core::crawler::{CrawlProgress, CrawlReport, FileInfo};
+use digup_core::crawler::{file_info, CrawlProgress, CrawlReport, FileInfo};
 use digup_core::db::Sql;
 use digup_core::doc;
 use digup_core::ext::ContentKey;
@@ -73,6 +73,18 @@ pub struct SyncSummary {
     pub kept_dataless: i64,
     /// Every count of this sync, as a Recheck reports it (`moved_by_hash`, `hashed`, …).
     pub report: RecheckReport,
+}
+
+/// What one `Indexer::hash_backfill` pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HashBackfill {
+    /// Files read and linked to their content.
+    pub hashed: i64,
+    /// Files left as they were: gone, an online-only placeholder, changed since their row was
+    /// written (the next sync re-queues them), or changing while read.
+    pub skipped: i64,
+    /// Every row has been looked at (false: stopped by `limit` or `should_stop`).
+    pub finished: bool,
 }
 
 /// `Indexer.Event`: one file's result in the first pass.
@@ -145,6 +157,11 @@ struct Prepared {
     /// Files already settled (skipped or failed while reading).
     outcomes: HashMap<usize, Outcome>,
     payload: Payload,
+    /// The full SHA-256 of each file read for its first step (by slot), taken right after the
+    /// extractor read it, on the preparation thread: the commit links it, so nothing reads the
+    /// file again once the model is done. Missing: not read whole, changed while read, or
+    /// already linked to a hash for its stat.
+    hashes: HashMap<usize, String>,
 }
 
 /// `Indexer.Payload`.
@@ -234,6 +251,9 @@ pub struct Indexer {
     measured: MeasuredCosts,
     /// Names the scratch batch folders (`jobsPrepared`).
     jobs_prepared: usize,
+    /// `hash_backfill` goes on after this `files.id` (rows it skipped aren't looked at again in
+    /// this process; a new one starts over, and only rows still without a hash qualify).
+    backfill_after: i64,
 }
 
 impl Indexer {
@@ -257,6 +277,7 @@ impl Indexer {
             costs_folder: None,
             measured: MeasuredCosts::default(),
             jobs_prepared: 0,
+            backfill_after: 0,
         })
     }
 
@@ -408,35 +429,102 @@ impl Indexer {
         )
     }
 
-    /// Links a file just indexed to its content (full SHA-256), so a later copy, touch or
-    /// cross-volume move of it is recognised without embedding. Read once, after indexing (the
-    /// bytes are warm in the page cache); skipped when a hash for this stat is already linked
-    /// (a clone, a file hashed by sync). A file that changes while it is read is left unlinked.
-    fn remember_content(&self, file: &FileRecord) -> Result<()> {
-        if self
-            .store
-            .content_of(file.id)
-            .map_err(Error::from)?
-            .is_some_and(|c| {
-                c.hash.is_some() && c.file_size == file.size && same_time(c.file_mtime, file.mtime)
+    /// Files of `job` already linked to a full hash taken at their current stat (a clone, a
+    /// file sync hashed): their preparation doesn't hash them again.
+    fn hashed_already(&self, job: &Job) -> HashSet<i64> {
+        if job.step.is_some() {
+            return HashSet::new();
+        }
+        job.files
+            .iter()
+            .filter(|file| {
+                matches!(
+                    self.store.content_of(file.id),
+                    Ok(Some(c)) if c.hash.is_some()
+                        && c.file_size == file.size
+                        && same_time(c.file_mtime, file.mtime)
+                )
             })
-        {
-            return Ok(());
-        }
-        let info = FileInfo {
-            is_regular: true,
-            size: file.size,
-            mtime: file.mtime,
-            inode: file.inode,
-            device: file.device,
-            dataless: false,
-        };
-        if let Ok(FullHash::Hash(hash)) = content_hash::full(&file.path, &info) {
+            .map(|file| file.id)
+            .collect()
+    }
+
+    // MARK: Hash backfill
+
+    /// Links `done`/`partial` rows that have no content hash for their stat (an index made
+    /// before the content tables, or files that changed while they were read) to the full
+    /// SHA-256 of their bytes, so later copies and cross-volume moves of them are recognised
+    /// without embedding. It reads files and never starts the model.
+    ///
+    /// Cheap and safe to stop anywhere: rows go in id order, each link is its own transaction,
+    /// `should_stop` is asked before every file and `limit` caps the files looked at. A file is
+    /// stat-ed first and read only when it is a regular, local (not online-only) file whose
+    /// size and mtime still match its row; anything else is skipped unread (the next sync deals
+    /// with it).
+    pub fn hash_backfill(
+        &mut self,
+        limit: Option<i64>,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<HashBackfill> {
+        const PAGE: i64 = 64;
+        let mut out = HashBackfill::default();
+        loop {
+            let mut rows: Vec<(i64, String, i64, f64)> = Vec::new();
             self.store
-                .link_content(file.id, &content_key(file.size, file.mtime, &hash))
+                .db
+                .query(
+                    "SELECT f.id, f.path, f.size, f.mtime FROM files f
+                     LEFT JOIN file_contents fc ON fc.file = f.id
+                     LEFT JOIN contents c ON c.id = fc.content
+                     WHERE f.id > ? AND f.state IN ('done', 'partial')
+                       AND (c.hash IS NULL OR fc.size != f.size OR abs(fc.mtime - f.mtime) >= 0.001)
+                     ORDER BY f.id LIMIT ?",
+                    vec![Sql::Int(self.backfill_after), Sql::Int(PAGE)],
+                    |row| {
+                        rows.push((
+                            row.int(0),
+                            row.text(1).unwrap_or_default(),
+                            row.int(2),
+                            row.double(3),
+                        ));
+                        Ok(())
+                    },
+                )
                 .map_err(Error::from)?;
+            if rows.is_empty() {
+                out.finished = true;
+                return Ok(out);
+            }
+            for (id, path, size, mtime) in rows {
+                if should_stop() || limit.is_some_and(|limit| out.hashed + out.skipped >= limit) {
+                    return Ok(out);
+                }
+                self.backfill_after = id;
+                let hash = match file_info(&path) {
+                    Some(live)
+                        if live.is_regular
+                            && !live.dataless
+                            && live.size == size
+                            && same_time(live.mtime, mtime) =>
+                    {
+                        match content_hash::full(&path, &live) {
+                            Ok(FullHash::Hash(hash)) => Some(hash),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match hash {
+                    Some(hash) => {
+                        self.store
+                            .link_content(id, &content_key(size, mtime, &hash))
+                            .map_err(Error::from)?;
+                        out.hashed += 1;
+                    }
+                    None => out.skipped += 1,
+                }
+            }
         }
-        Ok(())
     }
 
     /// Images and screenshots go to the model 8 at a time; other files one by one
@@ -709,8 +797,9 @@ impl Indexer {
             *ahead = next.map(|job| {
                 let options = self.options.clone();
                 let folder = self.scratch.join(format!("batch-{}", self.jobs_prepared));
+                let known = self.hashed_already(job);
                 let job = job.clone();
-                std::thread::spawn(move || Self::prepare_static(&job, &options, &folder))
+                std::thread::spawn(move || Self::prepare_static(&job, &options, &folder, &known))
             });
             if skip(job) {
                 let _ = std::fs::remove_dir_all(&prepared.folder);
@@ -770,12 +859,18 @@ impl Indexer {
     /// folder after the batch count.
     fn prepare(&self, job: &Job) -> Prepared {
         let folder = self.scratch.join(format!("batch-{}", self.jobs_prepared));
-        Self::prepare_static(job, &self.options, &folder)
+        Self::prepare_static(job, &self.options, &folder, &self.hashed_already(job))
     }
 
     /// A job read from disk and decoded, ready for the model. Its scratch files live in
-    /// `folder`. Files that fail to read settle as outcomes, not as panics.
-    fn prepare_static(job: &Job, options: &IndexOptions, folder: &Path) -> Prepared {
+    /// `folder`. Files that fail to read settle as outcomes, not as panics. A first step also
+    /// hashes each file read (`Prepared::hashes`), except those in `known` (already hashed).
+    fn prepare_static(
+        job: &Job,
+        options: &IndexOptions,
+        folder: &Path,
+        known: &HashSet<i64>,
+    ) -> Prepared {
         let batch = job.files.clone();
         let mut prepared = Prepared {
             batch,
@@ -783,6 +878,7 @@ impl Indexer {
             folder: folder.to_path_buf(),
             outcomes: HashMap::new(),
             payload: Payload::Nothing,
+            hashes: HashMap::new(),
         };
         let url = PathBuf::from(&prepared.batch[0].path);
         start_reading(&prepared.batch[0].path);
@@ -936,6 +1032,27 @@ impl Indexer {
             }
             prepared.payload = Payload::Nothing;
         }
+        if prepared.step.is_none() && !matches!(prepared.payload, Payload::Nothing) {
+            // Right after the extractor's read, while the bytes are in the page cache and
+            // before the model sees them: the stat taken at the crawl must still hold at the
+            // end, so the hash is of the bytes that were read (else no hash: `Unstable`).
+            for (slot, file) in prepared.batch.iter().enumerate() {
+                if prepared.outcomes.contains_key(&slot) || known.contains(&file.id) {
+                    continue;
+                }
+                let info = FileInfo {
+                    is_regular: true,
+                    size: file.size,
+                    mtime: file.mtime,
+                    inode: file.inode,
+                    device: file.device,
+                    dataless: false,
+                };
+                if let Ok(FullHash::Hash(hash)) = content_hash::full(&file.path, &info) {
+                    prepared.hashes.insert(slot, hash);
+                }
+            }
+        }
         prepared
     }
 
@@ -1023,8 +1140,13 @@ impl Indexer {
         }
         if !later {
             for (slot, file) in batch.iter().enumerate() {
-                if matches!(results[slot].0.as_str(), "done" | "partial") {
-                    self.remember_content(file)?;
+                if let (true, Some(hash)) = (
+                    matches!(results[slot].0.as_str(), "done" | "partial"),
+                    prepared.hashes.get(&slot),
+                ) {
+                    self.store
+                        .link_content(file.id, &content_key(file.size, file.mtime, hash))
+                        .map_err(Error::from)?;
                 }
             }
         }
@@ -1741,6 +1863,7 @@ mod tests {
     use super::{Job, Payload};
     use digup_core::options::IndexOptions;
     use digup_core::{FileKind, FileRecord};
+    use std::collections::HashSet;
 
     fn record(path: &str, kind: FileKind) -> FileRecord {
         FileRecord {
@@ -1776,8 +1899,12 @@ mod tests {
             files: vec![record(&file.to_string_lossy(), FileKind::Doc)],
             step: None,
         };
-        let prepared =
-            super::Indexer::prepare_static(&job, &IndexOptions::default(), &dir.join("batch-0"));
+        let prepared = super::Indexer::prepare_static(
+            &job,
+            &IndexOptions::default(),
+            &dir.join("batch-0"),
+            &HashSet::new(),
+        );
         // The file is 40 base+matra pairs and a newline: 41 characters, 81 scalars.
         match prepared.payload {
             Payload::Doc { characters, .. } => assert_eq!(
