@@ -547,6 +547,38 @@ fn a_moved_placeholder_keeps_its_row_and_vectors() {
     assert_eq!(fx.calls(), first);
 }
 
+/// M2 follow-up: the dry-run plan (`Indexer::plan_crawl`, what `digup recheck --dry-run`
+/// reports) counts a moved placeholder as a move, queues only the new file, and writes nothing.
+#[test]
+fn the_plan_alone_counts_a_moved_placeholder_and_writes_nothing() {
+    let fx = Fixture::new();
+    fx.write("old/report.txt", BODY);
+    fx.pass();
+    let before = fx.segments();
+    let states = fx.states();
+    std::fs::create_dir_all(fx.root.join("new")).unwrap();
+    std::fs::rename(
+        fx.root.join("old/report.txt"),
+        fx.root.join("new/report.txt"),
+    )
+    .unwrap();
+    let added = fx.write("added.txt", &body(1));
+
+    let store = IndexStore::open(&fx.index, MAIN_FILE).expect("open the main store");
+    let plan = Indexer::plan_crawl(
+        &store,
+        std::slice::from_ref(&fx.root),
+        fx.crawl_with_placeholders(&["new/report.txt"]),
+    )
+    .expect("the plan");
+    let r = &plan.report;
+    assert_eq!((r.moved, r.removed, r.added), (1, 0, 1), "{r:?}");
+    assert_eq!(r.hashed, 0, "a placeholder is never read");
+    assert_eq!(plan.queued, vec![added.to_string_lossy().to_string()]);
+    assert_eq!(fx.segments(), before, "nothing re-pathed");
+    assert_eq!(fx.states(), states, "nothing queued or removed");
+}
+
 /// M3: an index an older build made has every identity `0:0`. The first sync gives unchanged
 /// rows the files' identities, so a later move is found by identity: nothing read.
 #[test]

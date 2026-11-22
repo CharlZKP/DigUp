@@ -75,6 +75,17 @@ pub struct SyncSummary {
     pub report: RecheckReport,
 }
 
+/// What a sync would do, planned and not applied (`Indexer::plan_only`).
+#[derive(Debug, Default)]
+pub struct SyncPlan {
+    /// Every count the sync would report.
+    pub report: RecheckReport,
+    /// The paths the sync would queue (new or changed bytes, or moved with a new kind), in plan
+    /// order.
+    pub queued: Vec<String>,
+    pub crawl: CrawlReport,
+}
+
 /// What one `Indexer::hash_backfill` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HashBackfill {
@@ -324,6 +335,47 @@ impl Indexer {
         self.apply_crawl(roots, crawl)
     }
 
+    /// What [`sync`](Self::sync) would do to `store` for `roots`, planned and never applied:
+    /// the crawl, the rows under the roots, the reconcile with the same hash rules (stored hashes,
+    /// files read whole only where a hash decides something, placeholders never opened) — reads
+    /// only, nothing written and no transaction opened, so a writer is never kept waiting (review
+    /// M1). No `Indexer` is needed (`new` adds the side tables, a write): `digup recheck
+    /// --dry-run`'s plan.
+    pub fn plan_only(
+        store: &IndexStore,
+        options: &IndexOptions,
+        roots: &[PathBuf],
+        progress: &mut dyn FnMut(&CrawlProgress),
+    ) -> digup_core::db::Result<SyncPlan> {
+        let crawl = digup_core::crawler::crawl(roots, options, progress);
+        Self::plan_crawl(store, roots, crawl)
+    }
+
+    /// The plan half of [`plan_only`](Self::plan_only), for a crawl of `roots` made already
+    /// (as [`apply_crawl`](Self::apply_crawl): a test can hand it online-only placeholders).
+    pub fn plan_crawl(
+        store: &IndexStore,
+        roots: &[PathBuf],
+        crawl: CrawlReport,
+    ) -> digup_core::db::Result<SyncPlan> {
+        let plan = plan_of(store, roots, &crawl)?;
+        let queued = plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Changed { at, .. }
+                | Action::Added { at, .. }
+                | Action::MovedRequeued { at, .. } => Some(crawl.candidates[*at].path.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(SyncPlan {
+            report: plan.report,
+            queued,
+            crawl,
+        })
+    }
+
     /// The reconcile-and-apply half of [`sync`](Self::sync), for a crawl of `roots` made
     /// already. Public so a test can hand it what Linux can't make: a crawl that found online-only
     /// placeholders (`CrawlReport::dataless`).
@@ -332,32 +384,7 @@ impl Indexer {
         roots: &[PathBuf],
         crawl: CrawlReport,
     ) -> digup_core::db::Result<SyncSummary> {
-        let root_paths: Vec<String> = roots
-            .iter()
-            .map(|root| paths::standardize(&root.to_string_lossy()))
-            .collect();
-        let existing = self.store.files_under(&root_paths)?;
-        // A root that went away while it was being walked (a drive ejected mid-crawl)
-        // looked emptier than it is: keep its rows rather than take that for "deleted".
-        let vanished: Vec<String> = root_paths
-            .iter()
-            .filter(|path| !Path::new(path).exists())
-            .map(|path| paths::bound(path))
-            .collect();
-        let mut lookup = DiskHashes {
-            store: &self.store,
-            error: None,
-        };
-        let plan = reconcile::plan(
-            &crawl.candidates,
-            &existing,
-            &crawl.dataless,
-            &vanished,
-            &mut lookup,
-        );
-        if let Some(error) = lookup.error {
-            return Err(error);
-        }
+        let plan = plan_of(&self.store, roots, &crawl)?;
         let mut summary = SyncSummary::default();
         // Files held as placeholders (few): a row the crawl found readable again is let go.
         let mut dataless_held: HashSet<i64> = HashSet::new();
@@ -1979,6 +2006,39 @@ fn content_key(size: i64, mtime: f64, hash: &str) -> ContentKey {
         mtime,
         quick: None,
         hash: Some(hash.to_string()),
+    }
+}
+
+/// The reconcile plan of `crawl` against the rows of `store` under `roots` (reads only; the
+/// first database error of the hash lookup fails it).
+fn plan_of(
+    store: &IndexStore,
+    roots: &[PathBuf],
+    crawl: &CrawlReport,
+) -> digup_core::db::Result<reconcile::Plan> {
+    let root_paths: Vec<String> = roots
+        .iter()
+        .map(|root| paths::standardize(&root.to_string_lossy()))
+        .collect();
+    let existing = store.files_under(&root_paths)?;
+    // A root that went away while it was being walked (a drive ejected mid-crawl)
+    // looked emptier than it is: keep its rows rather than take that for "deleted".
+    let vanished: Vec<String> = root_paths
+        .iter()
+        .filter(|path| !Path::new(path).exists())
+        .map(|path| paths::bound(path))
+        .collect();
+    let mut lookup = DiskHashes { store, error: None };
+    let plan = reconcile::plan(
+        &crawl.candidates,
+        &existing,
+        &crawl.dataless,
+        &vanished,
+        &mut lookup,
+    );
+    match lookup.error {
+        Some(error) => Err(error),
+        None => Ok(plan),
     }
 }
 
