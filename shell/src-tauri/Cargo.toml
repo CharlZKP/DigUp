@@ -13,8 +13,8 @@ edition = "2021"
 publish = false
 
 [features]
-# In-app updates (updates.rs). `--no-default-features` builds a shell that never contacts an update feed.
-default = ["updater"]
+# In-app updates (updates.rs), off in this fork: build with `--features updater` for a shell that reads an update feed.
+default = []
 updater = ["dep:tauri-plugin-updater"]
 
 [build-dependencies]
