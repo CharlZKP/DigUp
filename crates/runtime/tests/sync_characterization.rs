@@ -1,7 +1,7 @@
 //! Characterization of what `Indexer::sync` + `run` do today when files move, are copied or are
-//! touched, with a counting `FakeEmbedder` (shape of `cli_scope.rs`). The move test pins current
-//! behaviour and is green. The copy / touch / cross-volume tests state the intended behaviour
-//! (zero embeds) and are `#[ignore = "R8"]` until the reconcile rewrite lands: today they embed.
+//! touched, with a counting `FakeEmbedder` (shape of `cli_scope.rs`). The move test pins the
+//! engine's rule; the copy / touch / cross-volume tests pin the reconciler's (`reconcile.rs`):
+//! known bytes are never embedded again.
 //!
 //! Unix-only (inode-keyed move detection, `set_modified`, temp folders).
 
@@ -199,7 +199,6 @@ fn a_move_inside_a_root_keeps_segment_ids_and_embeds_nothing() {
 
 /// A copy of an indexed file: the bytes are known, so nothing should be embedded again.
 #[test]
-#[ignore = "R8"]
 fn a_copy_is_not_embedded_again() {
     let fx = Fixture::new();
     let src = fx.write("a/plan.txt", BODY);
@@ -217,7 +216,6 @@ fn a_copy_is_not_embedded_again() {
 
 /// A touched file (mtime changed, bytes identical) should be recognised by content.
 #[test]
-#[ignore = "R8"]
 fn a_touched_file_is_not_embedded_again() {
     let fx = Fixture::new();
     let path = fx.write("a/plan.txt", BODY);
@@ -237,7 +235,6 @@ fn a_touched_file_is_not_embedded_again() {
 /// A cross-volume move cannot keep its inode: it shows up as copy-then-delete. The content is
 /// known, so the new row should reuse the old one's vectors.
 #[test]
-#[ignore = "R8"]
 fn a_cross_volume_move_simulated_as_copy_then_delete_is_reused() {
     let fx = Fixture::new();
     let src = fx.write("a/plan.txt", BODY);

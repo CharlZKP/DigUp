@@ -19,14 +19,18 @@ use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
+use digup_core::content_hash::{self, FullHash};
 use digup_core::costs::MeasuredCosts;
-use digup_core::crawler::{CrawlProgress, CrawlReport};
+use digup_core::crawler::{CrawlProgress, CrawlReport, FileInfo};
+use digup_core::db::Sql;
 use digup_core::doc;
+use digup_core::ext::ContentKey;
 use digup_core::extract::ExtractError;
 use digup_core::index_store::IndexStore;
 use digup_core::model::{Candidate, FileKind, FileRecord, Modality, SegmentKind};
 use digup_core::options::IndexOptions;
 use digup_core::paths;
+use digup_core::reconcile::{self, Action, HashLookup, Hashed, RecheckReport};
 use digup_core::search_text::{has_prose, has_words};
 use digup_core::uuid::uuid_string;
 use digup_native::{image, media, pdf};
@@ -59,6 +63,16 @@ pub struct SyncSummary {
     /// Files this sync queued for embedding (new or changed), so a watcher can index exactly
     /// those first.
     pub queued: Vec<i64>,
+    /// New paths holding the bytes of a file still indexed: given its vectors, not queued.
+    pub copied: i64,
+    /// Same path and bytes, new mtime: the stat is updated, nothing queued.
+    pub touched: i64,
+    /// Files that changed while they were read: left for the next sync, nothing queued.
+    pub deferred: i64,
+    /// Known files that are now online-only placeholders: kept, not read.
+    pub kept_dataless: i64,
+    /// Every count of this sync, as a Recheck reports it (`moved_by_hash`, `hashed`, …).
+    pub report: RecheckReport,
 }
 
 /// `Indexer.Event`: one file's result in the first pass.
@@ -267,9 +281,12 @@ impl Indexer {
 
     // MARK: Sync
 
-    /// Crawls `roots` and reconciles the index: new files are queued, changed ones re-queued,
-    /// moved ones re-pathed (no re-embedding), and files that are gone or newly excluded are
-    /// removed.
+    /// Crawls `roots` and reconciles the index (`digup_core::reconcile`, plan-rust.md §2.4): new
+    /// files are queued, changed ones re-queued, moved ones re-pathed (by identity, or by content
+    /// where the identity is unknown or changed), copies get the source's vectors, touched files
+    /// only their new stat, and files that are gone or newly excluded are removed. Nothing whose
+    /// bytes are known is embedded again. Files are read (hashed) before the write transaction,
+    /// and only where a hash can decide something.
     pub fn sync(
         &self,
         roots: &[PathBuf],
@@ -281,57 +298,145 @@ impl Indexer {
             .map(|root| paths::standardize(&root.to_string_lossy()))
             .collect();
         let existing = self.store.files_under(&root_paths)?;
-        let mut by_path: HashMap<String, FileRecord> = HashMap::new();
-        let mut by_inode: HashMap<String, FileRecord> = HashMap::new();
-        for file in &existing {
-            by_path.insert(file.path.clone(), file.clone());
-            if let Some(key) = move_key(file.device, file.inode) {
-                by_inode.insert(key, file.clone());
-            }
+        // A root that went away while it was being walked (a drive ejected mid-crawl)
+        // looked emptier than it is: keep its rows rather than take that for "deleted".
+        let vanished: Vec<String> = root_paths
+            .iter()
+            .filter(|path| !Path::new(path).exists())
+            .map(|path| paths::bound(path))
+            .collect();
+        let dataless: Vec<String> = crawl.dataless.iter().map(|(p, _, _)| p.clone()).collect();
+        let mut lookup = DiskHashes {
+            store: &self.store,
+            error: None,
+        };
+        let plan = reconcile::plan(
+            &crawl.candidates,
+            &existing,
+            &dataless,
+            &vanished,
+            &mut lookup,
+        );
+        if let Some(error) = lookup.error {
+            return Err(error);
         }
-        let seen: HashSet<String> = crawl.candidates.iter().map(|c| c.path.clone()).collect();
-        let mut moved_from: HashSet<String> = HashSet::new();
         let mut summary = SyncSummary::default();
         self.store.db.transaction(|| {
-            for file in &crawl.candidates {
-                match sync_action(file, &by_path, &by_inode, &seen, &moved_from) {
-                    SyncAction::Unchanged => summary.unchanged += 1,
-                    SyncAction::Changed(id) => {
-                        self.store.requeue_as(id, file)?;
-                        summary.changed += 1;
-                        summary.queued.push(id);
+            for link in &plan.links {
+                self.store
+                    .link_content(link.id, &content_key(link.size, link.mtime, &link.hash))?;
+            }
+            for action in &plan.actions {
+                match action {
+                    Action::Unchanged { .. } => summary.unchanged += 1,
+                    Action::Touched { id, at, hash } => {
+                        let file = &crawl.candidates[*at];
+                        self.set_stat(*id, file)?;
+                        self.store
+                            .link_content(*id, &content_key(file.size, file.mtime, hash))?;
+                        summary.touched += 1;
                     }
-                    SyncAction::Moved { id, from } => {
-                        self.store.move_file(id, &file.path)?;
-                        moved_from.insert(from);
+                    Action::Changed { id, at, hash } => {
+                        let file = &crawl.candidates[*at];
+                        self.store.requeue_as(*id, file)?;
+                        match hash {
+                            Some(hash) => {
+                                self.store
+                                    .link_content(*id, &content_key(file.size, file.mtime, hash))?;
+                            }
+                            None => self.store.db.run(
+                                "DELETE FROM file_contents WHERE file = ?",
+                                vec![Sql::Int(*id)],
+                            )?,
+                        }
+                        summary.changed += 1;
+                        summary.queued.push(*id);
+                    }
+                    Action::Moved { id, at } => {
+                        self.store.move_file(*id, &crawl.candidates[*at].path)?;
                         summary.moved += 1;
                     }
-                    SyncAction::Added => {
-                        summary.queued.push(self.store.insert(file)?);
+                    Action::MovedByHash { id, at, hash } => {
+                        let file = &crawl.candidates[*at];
+                        self.store.move_file(*id, &file.path)?;
+                        self.set_stat(*id, file)?;
+                        self.store
+                            .link_content(*id, &content_key(file.size, file.mtime, hash))?;
+                        summary.moved += 1;
+                    }
+                    Action::Copied { src, at, .. } => {
+                        self.store.clone_file(*src, &crawl.candidates[*at])?;
+                        summary.copied += 1;
+                    }
+                    Action::Added { at, hash } => {
+                        let file = &crawl.candidates[*at];
+                        let id = self.store.insert(file)?;
+                        if let Some(hash) = hash {
+                            self.store
+                                .link_content(id, &content_key(file.size, file.mtime, hash))?;
+                        }
+                        summary.queued.push(id);
                         summary.added += 1;
+                    }
+                    Action::Deferred { .. } => summary.deferred += 1,
+                    Action::KeptDataless { .. } => summary.kept_dataless += 1,
+                    Action::Removed { id } => {
+                        self.store.delete(*id)?;
+                        summary.removed += 1;
                     }
                 }
             }
-            // A root that went away while it was being walked (a drive ejected mid-crawl)
-            // looked emptier than it is: keep its rows rather than take that for "deleted".
-            let vanished: Vec<String> = root_paths
-                .iter()
-                .filter(|path| !Path::new(path).exists())
-                .map(|path| paths::bound(path))
-                .collect();
-            for row in &existing {
-                if !seen.contains(&row.path)
-                    && !moved_from.contains(&row.path)
-                    && !vanished.iter().any(|prefix| row.path.starts_with(prefix))
-                {
-                    self.store.delete(row.id)?;
-                    summary.removed += 1;
-                }
-            }
+            self.store.gc_unlinked_contents()?;
             Ok(())
         })?;
+        summary.report = plan.report;
         summary.crawl = crawl;
         Ok(summary)
+    }
+
+    /// The row takes the file's stat (a touch, a move by content: same bytes, new mtime/inode).
+    fn set_stat(&self, id: i64, file: &Candidate) -> digup_core::db::Result<()> {
+        self.store.db.run(
+            "UPDATE files SET size = ?, mtime = ?, inode = ?, device = ? WHERE id = ?",
+            vec![
+                Sql::Int(file.size),
+                Sql::Double(file.mtime),
+                Sql::Int(file.inode as i64),
+                Sql::Int(file.device as i64),
+                Sql::Int(id),
+            ],
+        )
+    }
+
+    /// Links a file just indexed to its content (full SHA-256), so a later copy, touch or
+    /// cross-volume move of it is recognised without embedding. Read once, after indexing (the
+    /// bytes are warm in the page cache); skipped when a hash for this stat is already linked
+    /// (a clone, a file hashed by sync). A file that changes while it is read is left unlinked.
+    fn remember_content(&self, file: &FileRecord) -> Result<()> {
+        if self
+            .store
+            .content_of(file.id)
+            .map_err(Error::from)?
+            .is_some_and(|c| {
+                c.hash.is_some() && c.file_size == file.size && same_time(c.file_mtime, file.mtime)
+            })
+        {
+            return Ok(());
+        }
+        let info = FileInfo {
+            is_regular: true,
+            size: file.size,
+            mtime: file.mtime,
+            inode: file.inode,
+            device: file.device,
+            dataless: false,
+        };
+        if let Ok(FullHash::Hash(hash)) = content_hash::full(&file.path, &info) {
+            self.store
+                .link_content(file.id, &content_key(file.size, file.mtime, &hash))
+                .map_err(Error::from)?;
+        }
+        Ok(())
     }
 
     /// Images and screenshots go to the model 8 at a time; other files one by one
@@ -913,6 +1018,13 @@ impl Indexer {
                         .finish(file.id, "failed", Some(&format!("{error}")), HashMap::new())
                         .map_err(Error::from)?;
                     results[slot] = ("failed".to_string(), Some(format!("{error}")));
+                }
+            }
+        }
+        if !later {
+            for (slot, file) in batch.iter().enumerate() {
+                if matches!(results[slot].0.as_str(), "done" | "partial") {
+                    self.remember_content(file)?;
                 }
             }
         }
@@ -1575,60 +1687,52 @@ impl Drop for Indexer {
     }
 }
 
-/// The key `sync` matches a vanished row to a file at a new path by: `device:inode`, or
-/// `None` for `(0, 0)`, which means "identity unknown" on every OS (a Windows build before
-/// the file index, an SMB share, a failed open). Keyed as "0:0", every unknown file would be
-/// one identity, and a new file could take a vanished file's row and vectors.
-fn move_key(device: u64, inode: u64) -> Option<String> {
-    if device == 0 && inode == 0 {
-        return None;
-    }
-    Some(format!("{}:{}", device, inode))
+fn same_time(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.001
 }
 
-/// What `sync` does with one crawled file (`Indexer.swift` sync loop).
-#[derive(Debug, PartialEq)]
-enum SyncAction {
-    Unchanged,
-    Changed(i64),
-    /// The row at `from` vanished and this file is it at a new path: re-path, no re-embedding.
-    Moved {
-        id: i64,
-        from: String,
-    },
-    Added,
+fn content_key(size: i64, mtime: f64, hash: &str) -> ContentKey {
+    ContentKey {
+        size,
+        mtime,
+        quick: None,
+        hash: Some(hash.to_string()),
+    }
 }
 
-/// The file at a known path is unchanged or changed; at a new path it is a move of a row
-/// whose path was not seen this crawl, with the same identity, size and mtime, else new.
-fn sync_action(
-    file: &Candidate,
-    by_path: &HashMap<String, FileRecord>,
-    by_identity: &HashMap<String, FileRecord>,
-    seen: &HashSet<String>,
-    moved_from: &HashSet<String>,
-) -> SyncAction {
-    if let Some(row) = by_path.get(&file.path) {
-        if row.size != file.size || (row.mtime - file.mtime).abs() > 0.001 || row.kind != file.kind
-        {
-            return SyncAction::Changed(row.id);
-        }
-        return SyncAction::Unchanged;
-    }
-    let row = move_key(file.device, file.inode).and_then(|key| by_identity.get(&key));
-    match row {
-        Some(row)
-            if !seen.contains(&row.path)
-                && !moved_from.contains(&row.path)
-                && row.size == file.size
-                && (row.mtime - file.mtime).abs() < 0.001 =>
-        {
-            SyncAction::Moved {
-                id: row.id,
-                from: row.path.clone(),
+/// `reconcile::HashLookup` on the real disk and the index's content links. The first database
+/// error is kept and fails the sync (the plan itself can't fail).
+struct DiskHashes<'a> {
+    store: &'a IndexStore,
+    error: Option<digup_core::db::Error>,
+}
+
+impl HashLookup for DiskHashes<'_> {
+    fn stored(&mut self, row: &FileRecord) -> Option<String> {
+        match self.store.content_of(row.id) {
+            Ok(Some(c)) if c.file_size == row.size && same_time(c.file_mtime, row.mtime) => c.hash,
+            Ok(_) => None,
+            Err(error) => {
+                self.error.get_or_insert(error);
+                None
             }
         }
-        _ => SyncAction::Added,
+    }
+
+    fn live(&mut self, path: &str, size: i64, mtime: f64) -> Hashed {
+        let info = FileInfo {
+            is_regular: true,
+            size,
+            mtime,
+            inode: 0,
+            device: 0,
+            dataless: false,
+        };
+        match content_hash::full(path, &info) {
+            Ok(FullHash::Hash(hash)) => Hashed::Hash(hash),
+            Ok(FullHash::Unstable) => Hashed::Unstable,
+            Ok(FullHash::Refused) | Err(_) => Hashed::Unavailable,
+        }
     }
 }
 
@@ -1697,20 +1801,22 @@ mod tests {
         assert_eq!(super::ocr_note("hello"), "ocr 5 chars");
     }
 
-    #[test]
-    fn move_key_treats_zero_identity_as_unknown() {
-        assert_eq!(super::move_key(0, 0), None);
-        assert_eq!(super::move_key(3, 7), Some("3:7".to_string()));
-    }
-
     /// `(0, 0)` is "identity unknown" (Windows before the file index, SMB, any failed open):
     /// two vanished rows without an identity must not make a new file a "move" of one of
     /// them, or its content would be another file's vectors.
     #[test]
     fn two_unknown_identity_rows_never_absorb_a_new_file() {
-        use super::{sync_action, SyncAction};
         use digup_core::model::Candidate;
-        use std::collections::{HashMap, HashSet};
+        use digup_core::reconcile::{plan, Action, HashLookup, Hashed};
+        struct Nothing;
+        impl HashLookup for Nothing {
+            fn stored(&mut self, _row: &FileRecord) -> Option<String> {
+                None
+            }
+            fn live(&mut self, _path: &str, _size: i64, _mtime: f64) -> Hashed {
+                Hashed::Unavailable
+            }
+        }
         let unknown = |id: i64, path: &str| FileRecord {
             id,
             inode: 0,
@@ -1718,13 +1824,6 @@ mod tests {
             ..record(path, FileKind::Doc)
         };
         let rows = [unknown(1, "/r/a.txt"), unknown(2, "/r/b.txt")];
-        let mut by_identity: HashMap<String, FileRecord> = HashMap::new();
-        for row in &rows {
-            // what `sync` builds: keyed by `move_key`, as the unfixed code keyed "0:0"
-            if let Some(key) = super::move_key(row.device, row.inode) {
-                by_identity.insert(key, row.clone());
-            }
-        }
         let file = Candidate {
             path: "/r/new/c.txt".to_string(),
             kind: FileKind::Doc,
@@ -1733,10 +1832,8 @@ mod tests {
             inode: 0,
             device: 0,
         };
-        let seen: HashSet<String> = [file.path.clone()].into_iter().collect();
-        assert_eq!(
-            sync_action(&file, &HashMap::new(), &by_identity, &seen, &HashSet::new()),
-            SyncAction::Added
-        );
+        let p = plan(&[file], &rows, &[], &[], &mut Nothing);
+        assert_eq!(p.actions[0], Action::Added { at: 0, hash: None });
+        assert_eq!(p.report.moved, 0);
     }
 }
