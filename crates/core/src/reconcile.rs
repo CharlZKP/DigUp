@@ -24,6 +24,11 @@
 //! - **Never one row onto two files, never two rows onto one file.** A row is claimed by at most
 //!   one move; a second file with the same bytes is a copy of it, and an ambiguous identity (two
 //!   vanished rows with one identity: hard links) is decided by content instead.
+//! - **Vectors are per kind.** A move that changes the kind (`a.txt` renamed `a.pdf`) keeps the
+//!   row but queues it again; only a done row of the same kind is a copy source.
+//! - **Inode reuse at the same size and mtime is a move** (accepted): on ext4, tmpfs or FAT a
+//!   new file can take a deleted one's identity, and with the exact same size and mtime it is
+//!   taken for that file moved, unread. Ruling it out would mean reading every moved file.
 //! - **Unproven is new.** Anything not proven the same is added and embedded: no data is lost,
 //!   at worst some work is repeated.
 
@@ -31,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::model::{Candidate, FileRecord};
+use crate::model::{Candidate, FileKind, FileRecord};
 
 /// The outcome of reading a file whole for its SHA-256.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +103,13 @@ pub enum Action {
     },
     /// A vanished row found at a new path by identity (same size and mtime): re-pathed.
     Moved { id: i64, at: usize },
+    /// A vanished row found at a new path (by identity, or by content: `hash`) as a file of
+    /// another kind (`a.txt` renamed `a.pdf`): re-pathed, takes the new stat, queued again.
+    MovedRequeued {
+        id: i64,
+        at: usize,
+        hash: Option<String>,
+    },
     /// A vanished row found at a new path by content (a cross-volume move, copy + delete, an
     /// identity the OS doesn't give): re-pathed, takes the new stat.
     MovedByHash { id: i64, at: usize, hash: String },
@@ -188,10 +200,11 @@ fn same_time(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.001
 }
 
-/// Rows whose vectors are worth copying: finished ones (a copy of a skipped or failed file is
-/// skipped or failed for the same reason). A pending or partial row is embedded as a new file.
+/// Rows whose vectors are worth copying: done ones. A pending or partial row is embedded as a
+/// new file; a failed or skipped one too, since its failure may be its path's or its moment's
+/// (MAX_PATH, a sharing violation, permissions) rather than its bytes'.
 fn copyable(row: &FileRecord) -> bool {
-    matches!(row.state.as_str(), "done" | "skipped" | "failed")
+    row.state == "done"
 }
 
 struct Planner<'a> {
@@ -261,9 +274,11 @@ impl Planner<'_> {
         }
     }
 
-    fn copy_source(&self, row: usize) -> bool {
+    /// Whether `row` can give its vectors to a new file of `kind` (vectors are made per kind).
+    fn copy_source(&self, row: usize, kind: FileKind) -> bool {
         matches!(self.status[row], Status::Present { .. } | Status::Kept)
             && copyable(&self.existing[row])
+            && self.existing[row].kind == kind
     }
 }
 
@@ -384,12 +399,19 @@ pub fn plan<D: Placeholder>(
             .unwrap_or_default();
         if let [index] = matches[..] {
             p.claimed.insert(index);
-            p.status[index] = Status::Present {
-                live: Some((file.path.clone(), file.size, file.mtime)),
+            // Requeued for another kind: its vectors are no copy source.
+            p.status[index] = if existing[index].kind == file.kind {
+                Status::Present {
+                    live: Some((file.path.clone(), file.size, file.mtime)),
+                }
+            } else {
+                Status::Gone
             };
-            actions[at] = Some(Action::Moved {
-                id: existing[index].id,
-                at,
+            let id = existing[index].id;
+            actions[at] = Some(if existing[index].kind == file.kind {
+                Action::Moved { id, at }
+            } else {
+                Action::MovedRequeued { id, at, hash: None }
             });
         } else {
             by_content.push(at);
@@ -412,7 +434,7 @@ pub fn plan<D: Placeholder>(
         let sources: Vec<usize> = group
             .iter()
             .copied()
-            .filter(|&index| p.copy_source(index))
+            .filter(|&index| p.copy_source(index, file.kind))
             .collect();
         let can_compare = !movable.is_empty()
             || sources.iter().any(|&index| {
@@ -438,11 +460,20 @@ pub fn plan<D: Placeholder>(
         if let Some(&(index, _)) = movable.iter().find(|(_, stored)| *stored == hash) {
             p.claimed.insert(index);
             p.known.insert(index, hash.clone());
-            p.status[index] = Status::Present { live: None };
-            actions[at] = Some(Action::MovedByHash {
-                id: existing[index].id,
-                at,
-                hash,
+            p.status[index] = if existing[index].kind == file.kind {
+                Status::Present { live: None }
+            } else {
+                Status::Gone
+            };
+            let id = existing[index].id;
+            actions[at] = Some(if existing[index].kind == file.kind {
+                Action::MovedByHash { id, at, hash }
+            } else {
+                Action::MovedRequeued {
+                    id,
+                    at,
+                    hash: Some(hash),
+                }
             });
             continue;
         }
@@ -532,10 +563,11 @@ pub fn plan<D: Placeholder>(
             Action::Touched { .. } => report.touched += 1,
             Action::Changed { .. } => report.modified += 1,
             Action::Moved { .. } => report.moved += 1,
-            Action::MovedByHash { .. } => {
+            Action::MovedByHash { .. } | Action::MovedRequeued { hash: Some(_), .. } => {
                 report.moved += 1;
                 report.moved_by_hash += 1;
             }
+            Action::MovedRequeued { hash: None, .. } => report.moved += 1,
             Action::Copied { .. } => report.copied += 1,
             Action::Added { .. } => report.added += 1,
             Action::Deferred { .. } => report.deferred += 1,

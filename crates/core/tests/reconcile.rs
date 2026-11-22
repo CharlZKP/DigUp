@@ -673,3 +673,98 @@ fn an_unchanged_row_takes_the_files_identity_when_its_own_is_unknown_or_other() 
     assert_eq!(p.report.unchanged, 4);
     assert!(fake.live_calls.is_empty() && fake.stored_calls.is_empty());
 }
+
+/// L1: a move that changes the kind (`a.txt` renamed `a.pdf`) keeps the row but its vectors
+/// were made for the other kind: re-pathed and queued again, by identity or by content.
+#[test]
+fn a_move_that_changes_the_kind_is_moved_and_queued_again() {
+    let mut fake = Fake::default();
+    fake.stored.insert(2, "bb".into());
+    fake.disk.insert("/r/new/b.pdf".into(), h("bb"));
+    let mut by_identity = cand("/r/new/a.pdf", 10, 1.0, 1, 5);
+    by_identity.kind = FileKind::Pdf;
+    let mut by_hash = cand("/r/new/b.pdf", 20, 1.0, 0, 0);
+    by_hash.kind = FileKind::Pdf;
+    let p = run(
+        &[by_identity, by_hash],
+        &[
+            row(1, "/r/a.txt", 10, 1.0, 1, 5),
+            row(2, "/r/b.txt", 20, 1.0, 0, 0),
+        ],
+        &mut fake,
+    );
+    assert_eq!(
+        p.actions,
+        vec![
+            Action::MovedRequeued {
+                id: 1,
+                at: 0,
+                hash: None
+            },
+            Action::MovedRequeued {
+                id: 2,
+                at: 1,
+                hash: Some("bb".into())
+            },
+        ]
+    );
+    assert_eq!(
+        (p.report.moved, p.report.removed, p.report.added),
+        (2, 0, 0)
+    );
+}
+
+/// L1: a copy whose kind differs from the source's is not given the source's vectors.
+#[test]
+fn a_copy_of_another_kind_is_added_not_cloned() {
+    let mut fake = Fake::default();
+    fake.stored.insert(1, "aa".into());
+    fake.disk.insert("/r/copy.pdf".into(), h("aa"));
+    let mut copy = cand("/r/copy.pdf", 10, 2.0, 1, 9);
+    copy.kind = FileKind::Pdf;
+    let p = run(
+        &[cand("/r/a.txt", 10, 1.0, 1, 5), copy],
+        &[row(1, "/r/a.txt", 10, 1.0, 1, 5)],
+        &mut fake,
+    );
+    assert_eq!(p.actions[1], Action::Added { at: 1, hash: None });
+    assert_eq!(p.report.copied, 0);
+}
+
+/// L2: a copy of a failed or skipped file is tried itself (a failure can be the path's or the
+/// moment's: MAX_PATH, a sharing violation, permissions), not marked failed unread.
+#[test]
+fn a_copy_of_a_failed_or_skipped_row_is_added_not_cloned() {
+    for state in ["failed", "skipped"] {
+        let mut fake = Fake::default();
+        fake.stored.insert(1, "aa".into());
+        fake.disk.insert("/r/copy".into(), h("aa"));
+        let mut source = row(1, "/r/a", 10, 1.0, 1, 5);
+        source.state = state.to_string();
+        let p = run(
+            &[cand("/r/a", 10, 1.0, 1, 5), cand("/r/copy", 10, 2.0, 1, 9)],
+            &[source],
+            &mut fake,
+        );
+        assert_eq!(p.actions[1], Action::Added { at: 1, hash: None }, "{state}");
+        assert_eq!(p.report.copied, 0, "{state}");
+    }
+}
+
+/// L3, an accepted trade-off: on ext4, tmpfs or FAT/exFAT a deleted file's identity can go to
+/// a new file at once. When the new file also has the old one's exact size and mtime (to the
+/// millisecond: `cp -p`, `rsync -a`, an archive extracted with its times), it is taken for the
+/// old row moved and keeps that row's vectors, unread. Reading every identity move to rule this
+/// out would cost a full read of every moved tree (goal 5); both stats matching exactly is rare,
+/// and an edit of the file later re-queues it as usual.
+#[test]
+fn an_identity_reused_with_the_same_size_and_mtime_is_taken_as_a_move() {
+    let mut fake = Fake::default();
+    let p = run(
+        &[cand("/r/new-file", 10, 1.0, 1, 5)],
+        &[row(1, "/r/deleted", 10, 1.0, 1, 5)],
+        &mut fake,
+    );
+    assert_eq!(p.actions, vec![Action::Moved { id: 1, at: 0 }]);
+    assert!(fake.live_calls.is_empty(), "no read: the trade-off");
+}

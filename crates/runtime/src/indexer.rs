@@ -375,6 +375,7 @@ impl Indexer {
                     | Action::Changed { id, .. }
                     | Action::Moved { id, .. }
                     | Action::MovedByHash { id, .. }
+                    | Action::MovedRequeued { id, .. }
                     | Action::Deferred { id: Some(id), .. } => Some(*id),
                     _ => None,
                 };
@@ -432,6 +433,17 @@ impl Indexer {
                         self.store
                             .link_content(*id, &content_key(file.size, file.mtime, hash))?;
                         summary.moved += 1;
+                    }
+                    Action::MovedRequeued { id, at, hash } => {
+                        let file = &crawl.candidates[*at];
+                        self.store.move_file(*id, &file.path)?;
+                        self.store.requeue_as(*id, file)?;
+                        if let Some(hash) = hash {
+                            self.store
+                                .link_content(*id, &content_key(file.size, file.mtime, hash))?;
+                        }
+                        summary.moved += 1;
+                        summary.queued.push(*id);
                     }
                     Action::Copied { src, at, .. } => {
                         self.store.clone_file(*src, &crawl.candidates[*at])?;
