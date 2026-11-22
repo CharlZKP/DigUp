@@ -49,7 +49,9 @@ pub struct CrawlProgress {
 
 /// `FileSystem.info`: the file's own facts, without following a link. `dataless` (an offline
 /// cloud placeholder) is the Apple rule: macOS reads it from `st_flags`; on Linux there are no
-/// dataless placeholders, so it is always `false`.
+/// dataless placeholders, so it is always `false`. `device`/`inode` are the identity a move is
+/// matched by: `st_dev`/`st_ino`, on Windows the volume serial and file index; `(0, 0)` means
+/// unknown.
 pub struct FileInfo {
     pub is_regular: bool,
     pub size: i64,
@@ -93,26 +95,78 @@ pub fn file_info(path: &str) -> Option<FileInfo> {
             dataless: false,
         })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        // Windows and others: the portable facts. There is no dataless rule to read here (the
-        // Apple rule is macOS-only), so `dataless` stays false, as on Linux.
+        // lstat's counterpart: the link itself, not its target.
         let meta = std::fs::symlink_metadata(path).ok()?;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|since| since.as_secs_f64())
-            .unwrap_or(0.0);
+        let (device, inode) = windows_identity(path);
         Some(FileInfo {
             is_regular: meta.is_file(),
             size: meta.len() as i64,
-            mtime,
+            mtime: portable_mtime(&meta),
+            inode,
+            device,
+            dataless: false,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        // Other systems: the portable facts, no identity (`(0, 0)` = unknown, never a move
+        // key) and no dataless rule.
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(FileInfo {
+            is_regular: meta.is_file(),
+            size: meta.len() as i64,
+            mtime: portable_mtime(&meta),
             inode: 0,
             device: 0,
             dataless: false,
         })
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn portable_mtime(meta: &std::fs::Metadata) -> f64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Windows file identity, the `st_dev`/`st_ino` pair of the other systems: the volume serial
+/// number and the 64-bit file index (`GetFileInformationByHandle`). Both survive a rename or a
+/// move on the same NTFS volume; a copy gets a new index. The handle asks for no access at
+/// all (attributes only, `FILE_FLAG_BACKUP_SEMANTICS` so a folder opens too,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` so a link is not followed), so it reads no contents and
+/// never recalls a cloud placeholder. Any failure is `(0, 0)`: unknown, never a move key.
+/// Caveats: FAT/exFAT indexes change on a move and can be reused, ReFS's 128-bit ids are
+/// folded to 64 bits here, an SMB share may answer 0; the move match also requires the same
+/// size, mtime and an old path no longer seen.
+#[cfg(windows)]
+fn windows_identity(path: &str) -> (u64, u64) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return (0, 0);
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for the duration of the call (`file` lives to the end of
+    // the function) and `info` is a valid, writable BY_HANDLE_FILE_INFORMATION.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return (0, 0);
+    }
+    let inode = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (u64::from(info.dwVolumeSerialNumber), inode)
 }
 
 /// `FileSystem.canList` (opendir on Linux): opening is enough — listing a cloud folder's top

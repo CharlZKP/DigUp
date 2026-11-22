@@ -475,3 +475,30 @@ fn code_outside_a_repo_counts_and_progress_counts_entries() {
         .all(|pair| pair[0].checked <= pair[1].checked));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The identity a move is matched by (`device`, `inode`): known (not `(0, 0)`), kept by a
+/// rename, new for a copy. On Windows it is the volume serial + file index (audit M2: it was
+/// `(0, 0)` for every file, so every moved file was embedded again). Runs on every OS; the
+/// Windows branch is the one it was written for.
+#[test]
+fn file_info_identity_survives_a_rename_and_differs_for_a_copy() {
+    let root = temp_tree("digup-crawl-identity");
+    touch(&root, "a.txt", b"identity");
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let copy = root.join("copy.txt");
+    let info = |path: &Path| crawler::file_info(&path.to_string_lossy()).expect("file info");
+    let before = info(&a);
+    assert!(before.inode != 0 && before.device != 0, "identity is known");
+    std::fs::rename(&a, &b).unwrap();
+    let renamed = info(&b);
+    assert_eq!(
+        (renamed.device, renamed.inode),
+        (before.device, before.inode),
+        "a rename keeps the identity"
+    );
+    std::fs::copy(&b, &copy).unwrap();
+    let copied = info(&copy);
+    assert_ne!(copied.inode, renamed.inode, "a copy is another file");
+    let _ = std::fs::remove_dir_all(&root);
+}

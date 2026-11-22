@@ -24,7 +24,7 @@ use digup_core::crawler::{CrawlProgress, CrawlReport};
 use digup_core::doc;
 use digup_core::extract::ExtractError;
 use digup_core::index_store::IndexStore;
-use digup_core::model::{FileKind, FileRecord, Modality, SegmentKind};
+use digup_core::model::{Candidate, FileKind, FileRecord, Modality, SegmentKind};
 use digup_core::options::IndexOptions;
 use digup_core::paths;
 use digup_core::search_text::{has_prose, has_words};
@@ -285,40 +285,31 @@ impl Indexer {
         let mut by_inode: HashMap<String, FileRecord> = HashMap::new();
         for file in &existing {
             by_path.insert(file.path.clone(), file.clone());
-            by_inode.insert(format!("{}:{}", file.device, file.inode), file.clone());
+            if let Some(key) = move_key(file.device, file.inode) {
+                by_inode.insert(key, file.clone());
+            }
         }
         let seen: HashSet<String> = crawl.candidates.iter().map(|c| c.path.clone()).collect();
         let mut moved_from: HashSet<String> = HashSet::new();
         let mut summary = SyncSummary::default();
         self.store.db.transaction(|| {
             for file in &crawl.candidates {
-                if let Some(row) = by_path.get(&file.path) {
-                    if row.size != file.size
-                        || (row.mtime - file.mtime).abs() > 0.001
-                        || row.kind != file.kind
-                    {
-                        self.store.requeue_as(row.id, file)?;
+                match sync_action(file, &by_path, &by_inode, &seen, &moved_from) {
+                    SyncAction::Unchanged => summary.unchanged += 1,
+                    SyncAction::Changed(id) => {
+                        self.store.requeue_as(id, file)?;
                         summary.changed += 1;
-                        summary.queued.push(row.id);
-                    } else {
-                        summary.unchanged += 1;
+                        summary.queued.push(id);
                     }
-                } else if let Some(row) = by_inode.get(&format!("{}:{}", file.device, file.inode)) {
-                    if !seen.contains(&row.path)
-                        && !moved_from.contains(&row.path)
-                        && row.size == file.size
-                        && (row.mtime - file.mtime).abs() < 0.001
-                    {
-                        self.store.move_file(row.id, &file.path)?;
-                        moved_from.insert(row.path.clone());
+                    SyncAction::Moved { id, from } => {
+                        self.store.move_file(id, &file.path)?;
+                        moved_from.insert(from);
                         summary.moved += 1;
-                    } else {
+                    }
+                    SyncAction::Added => {
                         summary.queued.push(self.store.insert(file)?);
                         summary.added += 1;
                     }
-                } else {
-                    summary.queued.push(self.store.insert(file)?);
-                    summary.added += 1;
                 }
             }
             // A root that went away while it was being walked (a drive ejected mid-crawl)
@@ -1584,6 +1575,63 @@ impl Drop for Indexer {
     }
 }
 
+/// The key `sync` matches a vanished row to a file at a new path by: `device:inode`, or
+/// `None` for `(0, 0)`, which means "identity unknown" on every OS (a Windows build before
+/// the file index, an SMB share, a failed open). Keyed as "0:0", every unknown file would be
+/// one identity, and a new file could take a vanished file's row and vectors.
+fn move_key(device: u64, inode: u64) -> Option<String> {
+    if device == 0 && inode == 0 {
+        return None;
+    }
+    Some(format!("{}:{}", device, inode))
+}
+
+/// What `sync` does with one crawled file (`Indexer.swift` sync loop).
+#[derive(Debug, PartialEq)]
+enum SyncAction {
+    Unchanged,
+    Changed(i64),
+    /// The row at `from` vanished and this file is it at a new path: re-path, no re-embedding.
+    Moved {
+        id: i64,
+        from: String,
+    },
+    Added,
+}
+
+/// The file at a known path is unchanged or changed; at a new path it is a move of a row
+/// whose path was not seen this crawl, with the same identity, size and mtime, else new.
+fn sync_action(
+    file: &Candidate,
+    by_path: &HashMap<String, FileRecord>,
+    by_identity: &HashMap<String, FileRecord>,
+    seen: &HashSet<String>,
+    moved_from: &HashSet<String>,
+) -> SyncAction {
+    if let Some(row) = by_path.get(&file.path) {
+        if row.size != file.size || (row.mtime - file.mtime).abs() > 0.001 || row.kind != file.kind
+        {
+            return SyncAction::Changed(row.id);
+        }
+        return SyncAction::Unchanged;
+    }
+    let row = move_key(file.device, file.inode).and_then(|key| by_identity.get(&key));
+    match row {
+        Some(row)
+            if !seen.contains(&row.path)
+                && !moved_from.contains(&row.path)
+                && row.size == file.size
+                && (row.mtime - file.mtime).abs() < 0.001 =>
+        {
+            SyncAction::Moved {
+                id: row.id,
+                from: row.path.clone(),
+            }
+        }
+        _ => SyncAction::Added,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Job, Payload};
@@ -1647,5 +1695,48 @@ mod tests {
         assert_eq!(super::ocr_note(&ocr), "ocr 12 chars");
         assert_eq!(super::ocr_note(""), "ocr 0 chars");
         assert_eq!(super::ocr_note("hello"), "ocr 5 chars");
+    }
+
+    #[test]
+    fn move_key_treats_zero_identity_as_unknown() {
+        assert_eq!(super::move_key(0, 0), None);
+        assert_eq!(super::move_key(3, 7), Some("3:7".to_string()));
+    }
+
+    /// `(0, 0)` is "identity unknown" (Windows before the file index, SMB, any failed open):
+    /// two vanished rows without an identity must not make a new file a "move" of one of
+    /// them, or its content would be another file's vectors.
+    #[test]
+    fn two_unknown_identity_rows_never_absorb_a_new_file() {
+        use super::{sync_action, SyncAction};
+        use digup_core::model::Candidate;
+        use std::collections::{HashMap, HashSet};
+        let unknown = |id: i64, path: &str| FileRecord {
+            id,
+            inode: 0,
+            device: 0,
+            ..record(path, FileKind::Doc)
+        };
+        let rows = [unknown(1, "/r/a.txt"), unknown(2, "/r/b.txt")];
+        let mut by_identity: HashMap<String, FileRecord> = HashMap::new();
+        for row in &rows {
+            // what `sync` builds: keyed by `move_key`, as the unfixed code keyed "0:0"
+            if let Some(key) = super::move_key(row.device, row.inode) {
+                by_identity.insert(key, row.clone());
+            }
+        }
+        let file = Candidate {
+            path: "/r/new/c.txt".to_string(),
+            kind: FileKind::Doc,
+            size: 1_000,
+            mtime: 1.0,
+            inode: 0,
+            device: 0,
+        };
+        let seen: HashSet<String> = [file.path.clone()].into_iter().collect();
+        assert_eq!(
+            sync_action(&file, &HashMap::new(), &by_identity, &seen, &HashSet::new()),
+            SyncAction::Added
+        );
     }
 }
