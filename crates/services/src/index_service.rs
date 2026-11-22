@@ -1541,18 +1541,19 @@ fn run_part(state: &mut Serve, flags: &Flags, code: bool, ids: Option<&HashSet<i
     let so_far = state.pass.get(&code).copied().unwrap_or((0, 0));
     let mut total = so_far.1.max(so_far.0 + pending_count(state, code));
     let mut done_this_run: i64 = 0;
-    // The heartbeat names the file being read: the queue in the order the run
-    // takes it (`Indexer::run` reads the same `pending`), the next one after
-    // each that is done.
+    // The heartbeat names the file being read: first the head of the queue
+    // (`Indexer::run` takes the same `pending` order; one row, never the whole
+    // queue — review L7), then each event's `next`, the file the run takes
+    // after the one it just did.
     set_phase(state, if code { "index code" } else { "index" });
-    let order: Vec<String> = part(state, code)
+    let first: Option<String> = part(state, code)
         .indexer
         .store
-        .pending(None, ids)
+        .pending(Some(1), ids)
         .unwrap_or_default()
         .into_iter()
-        .map(|file| file.path)
-        .collect();
+        .next()
+        .map(|file| file.path);
     let beat = state.beat.clone();
     let controls = state.controls.clone();
     let beat_at = |done: i64, total: i64, current: Option<String>| {
@@ -1562,15 +1563,11 @@ fn run_part(state: &mut Serve, flags: &Flags, code: bool, ids: Option<&HashSet<i
             b.total = Some(total);
         }
     };
-    beat_at(so_far.0, total, order.first().cloned());
+    beat_at(so_far.0, total, first);
     let on_event = &mut |event: &Event| {
         done_this_run = event.done as i64;
         total = total.max(so_far.0 + event.total as i64);
-        beat_at(
-            so_far.0 + event.done as i64,
-            total,
-            order.get(event.done).cloned(),
-        );
+        beat_at(so_far.0 + event.done as i64, total, event.next.clone());
         emit(&serde_json::json!({
             "event": "file",
             "new": is_new,
